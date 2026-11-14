@@ -235,6 +235,10 @@ class FLMFlasher:
         self.init(3)                           # operation 3 = verify
         try:
             self._resilient(lambda: self.verify(addr, data))
+        except FLMError as e:
+            raise FLMError("%s (debug port was re-synced; flash may be unmapped "
+                           "to SWD on this part, rerun with verify off and read "
+                           "back by another route)" % e)
         finally:
             self.uninit(3)
 
