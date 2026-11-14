@@ -291,3 +291,15 @@ def test_call_ignores_reset_bit_left_before_the_call(monkeypatch):
     # Set before resume (read clears it), then the algorithm halts normally.
     f = _call_flasher([1 << 25, 0, 1 << 17], monkeypatch)
     assert f._call(0x20000061, 0x1000) == 0
+
+
+def test_uninit_after_reset_is_skipped_and_the_reset_error_survives(monkeypatch):
+    # erase_range's finally calls uninit; it must not replace the reset error.
+    f = _call_flasher([0, 1 << 25], monkeypatch)
+    with pytest.raises(flm.FLMError, match="target reset during algo call"):
+        try:
+            f._call(0x20000061, 0x1000)
+        finally:
+            f.uninit(1)
+    with pytest.raises(flm.FLMError, match="state lost"):
+        f._call(0x20000061)           # no further calls until reload()

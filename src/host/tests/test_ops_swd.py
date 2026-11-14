@@ -602,3 +602,72 @@ class TestSwdGuard:
         # never pass caller=; the decorator must not change that contract.
         _patch_session(monkeypatch, cm=_FakeCM(halted=False))
         assert ops.halt()["ok"] is True
+
+
+class TestFlmFailureFinish:
+    """_flm_finish runs on every exit of an FLM entry point: a setup failure is a
+    result, and an interrupt after flash was touched halts instead of resuming."""
+
+    @pytest.fixture(autouse=True)
+    def _clock(self, monkeypatch):
+        monkeypatch.setattr(ops, "time", types.SimpleNamespace(
+            ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
+
+    def test_erase_all_reports_dead_swd_as_a_result(self, monkeypatch):
+        cm = _FakeCM()
+
+        def _dead():
+            raise RuntimeError("read_dp 0x0: ack=7")
+        cm.reset_and_halt = _dead
+        cm.sysreset = _dead
+        _patch_session(monkeypatch, cm=cm)
+        fl = types.SimpleNamespace(cm=cm, reload=lambda: None,
+                                   erase_all=lambda: None)
+        monkeypatch.setattr(ops, "_require_flm", lambda: fl)
+
+        result = ops.erase_all()
+
+        assert result["ok"] is False
+        assert "ack=7" in result["err"]
+        assert "ack=7" in result["state"]["swd"]
+
+    def test_flash_stream_interrupt_halts_instead_of_resuming(self, monkeypatch):
+        cm = _FakeCM()
+        _patch_session(monkeypatch, cm=cm)
+        fl = types.SimpleNamespace(cm=cm, page_size=64, reload=lambda: None,
+                                   program=lambda *a, **k: None)
+        monkeypatch.setattr(ops, "_require_flm", lambda: fl)
+        monkeypatch.setattr(ops, "_flm_erase_range", lambda f, a, n: None)
+        monkeypatch.setattr(
+            ops.netutil, "accept",
+            lambda srv, timeout: (types.SimpleNamespace(close=lambda: None), None),
+            raising=False)
+
+        def _ctrl_c(cl, buf):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(ops.netutil, "recv_into", _ctrl_c, raising=False)
+        monkeypatch.setattr(ops.netutil, "send_all", lambda *a, **k: None,
+                            raising=False)
+
+        with pytest.raises(KeyboardInterrupt):
+            ops.flash_stream(0x1000, 8, port=0)
+
+        assert cm.is_halted() is True
+        assert cm.sysreset_called is False
+
+    def test_flash_file_rejected_input_leaves_core_running(
+            self, monkeypatch, tmp_path):
+        cm = _patch_session(monkeypatch, cm=_FakeCM())
+        img = tmp_path / "img.bin"
+        img.write_bytes(b"\x00" * 16)
+        monkeypatch.setattr(ops, "_require_flm", lambda: types.SimpleNamespace())
+
+        def _bad(fl, addr, f, verify):
+            raise ValueError("program addr not word-aligned")
+        monkeypatch.setattr(ops, "_flm_program_file", _bad)
+
+        with pytest.raises(ValueError):
+            ops.flash_file(0x1001, str(img))
+
+        assert cm.reset_halt_called is False
+        assert cm.sysreset_called is True      # DUT restarted, not left halted

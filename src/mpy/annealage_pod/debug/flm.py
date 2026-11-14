@@ -70,6 +70,7 @@ class FLMFlasher:
             sectors = [(0, self.page_size)]
         self.sectors = sorted((int(o), int(s)) for o, s in sectors)
         self._loaded = False
+        self._lost = False      # set when a call is lost to a reset or timeout
 
     # ── blob loading ─────────────────────────────────────────────────────
 
@@ -90,6 +91,7 @@ class FLMFlasher:
         # needed if the target's SRAM has been disturbed since load() (a reset,
         # or the DUT running its own firmware over the load region).
         self._loaded = False
+        self._lost = False
         self.load()
 
     # ── sector geometry ──────────────────────────────────────────────────
@@ -126,6 +128,9 @@ class FLMFlasher:
     # ── algorithm calls ──────────────────────────────────────────────────
 
     def _call(self, pc, r0=0, r1=0, r2=0, r3=0, timeout_ms=8000):
+        if self._lost:
+            raise FLMError("algorithm state lost after a reset or timeout; "
+                           "reload before the next call")
         a = self.algo
         cm = self.cm
         cm.write_core_reg(0, r0)
@@ -156,6 +161,7 @@ class FLMFlasher:
                 diaglog.log("algo_reset", pc=diaglog.h(pc), r0=diaglog.h(r0),
                             dhcsr=diaglog.h(d),
                             ms=time.ticks_diff(time.ticks_ms(), t0))
+                self._lost = True
                 raise FLMError("target reset during algo call at pc=0x%08x" % pc)
             if d & S_HALT:
                 break
@@ -163,6 +169,7 @@ class FLMFlasher:
                 diaglog.log("algo_timeout", pc=diaglog.h(pc), r0=diaglog.h(r0),
                             dhcsr=diaglog.h(d), ms=timeout_ms)
                 cm.halt()
+                self._lost = True
                 raise FLMError("algo call timed out at pc=0x%08x" % pc)
         rc = cm.read_core_reg(0)
         diaglog.log("algo", pc=diaglog.h(pc), r0=diaglog.h(r0), r1=diaglog.h(r1),
@@ -181,6 +188,10 @@ class FLMFlasher:
                 raise FLMError("Init(fnc=%d) returned %d" % (fnc, r))
 
     def uninit(self, fnc):
+        # After a reset or timeout the algorithm's state is gone, so UnInit can
+        # only fail and would replace the error that matters.
+        if self._lost:
+            return
         if "pc_unInit" in self.algo:
             self._call(self.algo["pc_unInit"], fnc)
 

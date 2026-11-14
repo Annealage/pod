@@ -29,6 +29,10 @@ _flm = None
 _flm_algo = None
 _flm_stage = None
 
+# Initial err of an FLM entry point. Still set when the body is left by an
+# exception that is not caught (Ctrl-C), so _flm_finish treats it as a failure.
+_INTERRUPTED = "interrupted"
+
 
 class SwdBusy(Exception):
     """Raised by the @_guarded entry-point wrapper: another caller holds the
@@ -44,8 +48,8 @@ class SwdBusy(Exception):
         if sticky:
             # The lease is already released; only the sticky window refuses.
             msg = ("annealage-pod: SWD BUSY - used by %s %ds ago, lease "
-                   "released; retry after the sticky window (%ds)"
-                   % (who, age, STICKY_S))
+                   "released; retry in %ds"
+                   % (who, age, max(1, STICKY_S - age)))
         else:
             msg = ("annealage-pod: SWD BUSY - held by %s%s"
                    % (who, (" %ds ago" % age) if age is not None else ""))
@@ -283,7 +287,7 @@ def _flm_finish(cm, err, touched):
         if err is None:
             err = repr(e)
     diaglog.log("flm_end", ok=int(err is None), touched=int(bool(touched)),
-                halted=int(state["halted"]), swd=repr(state["swd"]))
+                halted=int(state["halted"]), swd=state["swd"].replace(" ", "_"))
     if err is not None:
         # Last events, for a caller that has no log connection open.
         state["log"] = diaglog.tail(20)
@@ -360,21 +364,28 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
     dp, ap, cm = _ensure(clkdiv)
     fl = _require_flm()
     f = open(path, "rb")
-    ok = False
+    err = _INTERRUPTED
+    touched = True
+    n = dt = 0
     try:
         t0 = time.ticks_ms()
         n = _flm_program_file(fl, addr, f, verify)
         dt = time.ticks_diff(time.ticks_ms(), t0)
-        ok = True
+        err = None
+    except ValueError as e:
+        touched = False         # rejected before the DUT was touched
+        err = repr(e)
+        raise
+    except Exception as e:  # noqa: BLE001 - re-raised below
+        err = repr(e)
+        raise
     finally:
         f.close()
-        # In the finally, not after it: a failed program must not leave the DUT
-        # parked on the algorithm's own breakpoint. A failure leaves the core
-        # halted at the reset vector (_flm_finish); the exception propagates.
-        err, _state = _flm_finish(cm, None if ok else "flash_file failed", True)
-        if ok and err is not None:
-            raise RuntimeError(err)
-    return {"ok": True, "addr": addr, "bytes": n, "ms": dt}
+        # In the finally so a failed or interrupted program never leaves the DUT
+        # parked on the algorithm's own breakpoint. A failure after the DUT was
+        # touched leaves the core halted at the reset vector (_flm_finish).
+        err, state = _flm_finish(cm, err, touched)
+    return {"ok": err is None, "addr": addr, "bytes": n, "ms": dt, "state": state}
 
 
 @_guarded('flash_stream')
@@ -394,9 +405,8 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     diaglog.log("flash_stream", addr=diaglog.h(addr), len=total_len, chunk=chunk)
     dp, ap, cm = _ensure(clkdiv)
     fl = _require_flm()
-    _flm_begin(fl)
     page = fl.page_size
-    err = None
+    err = _INTERRUPTED
     # Flash touched so far: erase range attempted, whether it completed, and
     # bytes programmed. Reported on every result so a failure names the damage.
     prog = {"erase_start": None, "erase_len": 0, "erase_complete": False,
@@ -407,47 +417,55 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     cl = None
     try:
-        srv.bind(("::", port))
-        srv.listen(1)
-        cl, _ = netutil.accept(srv, 30)   # bounded + Ctrl-C-interruptible
+        try:
+            srv.bind(("::", port))
+            srv.listen(1)
+            cl, _ = netutil.accept(srv, 30)   # bounded + Ctrl-C-interruptible
+            _flm_begin(fl)
 
-        # erase the covered region once (host is connected; its stream buffers
-        # in TCP while we erase)
-        start = addr & ~(page - 1)
-        span = ((addr & (page - 1)) + total_len + page - 1) & ~(page - 1)
-        prog["erase_start"] = start
-        prog["erase_len"] = span
-        diaglog.log("erase_start", addr=diaglog.h(start), len=span)
-        _flm_erase_range(fl, start, span)
-        prog["erase_complete"] = True
-        diaglog.log("erase_done", addr=diaglog.h(start), len=span)
+            # erase the covered region once (host is connected; its stream
+            # buffers in TCP while we erase)
+            start = addr & ~(page - 1)
+            span = ((addr & (page - 1)) + total_len + page - 1) & ~(page - 1)
+            prog["erase_start"] = start
+            prog["erase_len"] = span
+            diaglog.log("erase_start", addr=diaglog.h(start), len=span)
+            _flm_erase_range(fl, start, span)
+            prog["erase_complete"] = True
+            diaglog.log("erase_done", addr=diaglog.h(start), len=span)
 
-        buf = bytearray(chunk)
-        mv = memoryview(buf)
-        a = addr
-        left = total_len
-        while left > 0:
-            n = chunk if left > chunk else left
-            got = netutil.recv_into(cl, mv[:n])
-            if got == 0:
-                err = "short read"
-                break
-            fl.program(a, bytes(mv[:got]), erase=False, verify=verify)
-            a += got
-            left -= got
-            prog["programmed"] += got
-            diaglog.drain()
-    except Exception as e:  # noqa: BLE001 - return as a result, not a raise
-        err = repr(e)
+            buf = bytearray(chunk)
+            mv = memoryview(buf)
+            a = addr
+            left = total_len
+            while left > 0:
+                n = chunk if left > chunk else left
+                got = netutil.recv_into(cl, mv[:n])
+                if got == 0:
+                    err = "short read"
+                    break
+                fl.program(a, bytes(mv[:got]), erase=False, verify=verify)
+                a += got
+                left -= got
+                prog["programmed"] += got
+                diaglog.drain()
+            if err == _INTERRUPTED:
+                err = None
+        except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+            err = repr(e)
+        finally:
+            if cl is not None:
+                try:
+                    netutil.send_all(
+                        cl, b"\x01" if err is None else b"\x00", timeout_s=5)
+                except Exception:
+                    pass
+                cl.close()
+            srv.close()
     finally:
-        if cl is not None:
-            try:
-                netutil.send_all(cl, b"\x01" if err is None else b"\x00", timeout_s=5)
-            except Exception:
-                pass
-            cl.close()
-        srv.close()
-    err, state = _flm_finish(cm, err, prog["erase_start"] is not None)
+        # An interrupt leaves err at _INTERRUPTED, which _flm_finish treats as a
+        # failure; the exception then continues to propagate.
+        err, state = _flm_finish(cm, err, prog["erase_start"] is not None)
     prog["ok"] = err is None
     prog["addr"] = addr
     prog["bytes"] = prog["programmed"]
@@ -463,22 +481,24 @@ def erase_all(clkdiv=swd_pio.DEFAULT_CLKDIV):
     # using its EraseChip entry point if it has one and a sector sweep
     # otherwise. _require_flm runs before the try (matching flash_stream):
     # raising there (no algorithm installed) means nothing has touched the DUT
-    # yet, and the finally's restore must not run in that case - it would
-    # sysreset a DUT that was never halted. Once past it, the core is always
-    # restored in the finally (see _flm_restore for why a system reset is
-    # needed rather than a plain resume); a restore failure is reported rather
-    # than swallowed, since it means the DUT was left in whatever state the
-    # erase attempt left it in.
+    # yet. Past it, _flm_finish always runs, including on Ctrl-C: it restarts
+    # the DUT if the erase never began, and otherwise reset-halts it (see
+    # _flm_finish). Setup and erase errors are returned, not raised.
     dp, ap, cm = _ensure(clkdiv)
     fl = _require_flm()
-    err = None
+    err = _INTERRUPTED
+    touched = False
     t0 = time.ticks_ms()
-    _flm_begin(fl)
     try:
-        fl.erase_all()
-    except Exception as e:  # noqa: BLE001 - return as a result, not a raise
-        err = repr(e)
-    err, state = _flm_finish(cm, err, True)
+        try:
+            _flm_begin(fl)
+            touched = True
+            fl.erase_all()
+            err = None
+        except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+            err = repr(e)
+    finally:
+        err, state = _flm_finish(cm, err, touched)
     dt = time.ticks_diff(time.ticks_ms(), t0)
     return {"ok": err is None, "ms": dt, "err": err, "state": state}
 

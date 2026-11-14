@@ -354,15 +354,17 @@ between them.
 `FLMFlasher.load()` is deliberately idempotent - it no-ops once `_loaded` is
 set, so a multi-page `program()` does not re-upload the algorithm blob per
 page. That cache is only valid while the DUT's SRAM at `load_address` still
-holds what was last uploaded there. `ops._flm_restore` (the gap-1 fix,
-cmsis-flash-completion.md) ends every FLM operation with `cm.sysreset()`, which
-reboots the DUT into its own firmware - and that firmware runs over the same
-low-SRAM region the algorithm was loaded into, so the blob is gone the moment
-the DUT's own code starts running. `ops.py`'s three entry points
+holds what was last uploaded there, and the DUT's own firmware runs over the same
+low-SRAM region the algorithm was loaded into. `ops._flm_restore` (the gap-1 fix,
+cmsis-flash-completion.md) ends a successful FLM operation with `cm.sysreset()`,
+which reboots the DUT into its own firmware, and that firmware runs over the same
+low-SRAM region, so the blob is gone the moment the DUT's own code starts running.
+A failure after flash was touched ends in reset-and-halt instead (`_flm_finish`),
+with the same effect on SRAM. `ops.py`'s three entry points
 (`flash_file`/`flash_stream`/`erase_all`) are safe because each calls
-`_flm_begin()` -> `reload()` at the start of its own operation regardless of
-what `_require_flm()` handed back (a fresh instance or last operation's
-cached one), forcing a re-upload every time.
+`_flm_begin()` at the start of its own operation: it reset-halts the core and calls
+`reload()`, forcing a re-upload every time regardless of what `_require_flm()`
+handed back (a fresh instance or last operation's cached one).
 
 A script driving `_require_flm()` directly - `flm_validate.py`, or anything at
 a REPL - does not get that for free, and `_require_flm` may return the **same

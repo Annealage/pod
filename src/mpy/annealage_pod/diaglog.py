@@ -12,7 +12,7 @@
 #   <seq> <ms> <tag> <k=v ...>                              one event
 #   # dropped <N>                                           ring overran reader
 #   # busy                                                  a reader is already attached
-#   # repeat n=<N>                                          N identical events collapsed
+#   <seq> <ms> repeat n=<N>                                 N identical events collapsed
 #
 # A synchronous operation (flash_stream) holds the event loop, so serve() cannot
 # run during it; such operations call drain() at their own loop boundaries.
@@ -192,11 +192,13 @@ def _attach(cli):
 
 
 def _reader_gone():
-    # A closed reader shows as an empty recv; no data is expected from it.
+    # A closed reader shows as an empty recv; no data is expected from it. Any
+    # error other than "nothing to read" (reset, not connected) also means the
+    # reader is gone, so an idle pod does not keep a dead reader's slot.
     try:
         return _cli.recv(16) == b""
-    except OSError:
-        return False
+    except OSError as e:
+        return not (e.args and e.args[0] == _EAGAIN)
 
 
 async def serve(port):

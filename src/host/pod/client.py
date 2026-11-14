@@ -1142,13 +1142,16 @@ class Pod(DebugBackend):
             erase_result = self._erase_all_on_pod()
             if not erase_result.get("ok"):
                 return {"ok": False, "segments": [], "bytes": 0,
-                        "err": erase_result.get("err", "erase_all failed")}
+                        "err": erase_result.get("err", "erase_all failed"),
+                        "state": erase_result.get("state")}
 
         seg_results = []
         all_ok = True
         total_bytes = 0
 
         err = None
+        erased: list = []
+        state = None
         for lma, data, region in segments:
             size = len(data)
             if region == "flash":
@@ -1168,17 +1171,29 @@ class Pod(DebugBackend):
             seg_dict["lma"] = lma
             seg_dict["region"] = region
             seg_results.append(seg_dict)
+            # bytes counts flash actually programmed, including a segment that
+            # failed part-way; RAM segments only count when they succeed.
+            if region == "flash":
+                total_bytes += seg_dict.get("bytes", 0)
+                erased.extend(seg_dict.get("erased") or [])
+            elif seg_dict.get("ok"):
+                total_bytes += size
             if not seg_dict.get("ok"):
                 # Fail fast: a partial flash is bad, so stop before writing more.
                 # seg_results carries what was applied; err names the failure.
                 all_ok = False
                 err = "segment at 0x%08x (%s) failed: %s" % (
                     lma, region, seg_dict.get("err"))
+                state = seg_dict.get("state")
                 break
-            total_bytes += size
 
-        return {"ok": all_ok, "segments": seg_results, "bytes": total_bytes,
-                "err": err}
+        result = {"ok": all_ok, "segments": seg_results, "bytes": total_bytes,
+                  "err": err}
+        if erased:
+            result["erased"] = erased
+        if state:
+            result["state"] = state
+        return result
 
     def _gate_usbip(self, force: bool) -> Optional[dict]:
         """Refuse a displacing SWD op when another host holds the USB/IP import.

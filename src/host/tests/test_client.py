@@ -931,6 +931,31 @@ class TestFlashDutUsesFlm:
 
         assert events == ["erase", "stream"]
 
+    def test_elf_first_segment_failure_keeps_partial_progress(
+            self, monkeypatch, fake_runner):
+        # A failing first flash segment must not report bytes: 0 and hide the
+        # sectors it already erased and programmed.
+        import pod.elf_loader as el
+        import pod.usbip as u
+
+        monkeypatch.setattr(u, "ports", lambda: [])
+        monkeypatch.setattr(el, "is_elf", lambda path: True)
+        monkeypatch.setattr(el, "parse_load_segments",
+                            lambda path, ranges: [(0x0, b"\xaa" * 8, "flash")])
+        p = Pod(addr4="10.0.0.1", runner=fake_runner)
+        p._elf_flash_ranges = [(0x0, 0x100000)]
+        p._flm_installed = {"installed": True, "name": "fake"}
+        monkeypatch.setattr(p, "_flash_region_chunked", lambda *a, **k: {
+            "ok": False, "addr": 0, "bytes": 4, "err": "boom",
+            "erased": [[0, 0x1000]], "state": {"halted": True, "swd": "ok"}})
+
+        r = p.flash_dut("fake.elf")
+
+        assert r["ok"] is False
+        assert r["bytes"] == 4
+        assert r["erased"] == [[0, 0x1000]]
+        assert r["state"]["halted"] is True
+
     def test_flat_binary_target_reaches_flm_resolution(self, monkeypatch,
                                                         fake_runner):
         # Gap 7 of cmsis-flash-completion.md: flash_dut(target=...) used to be

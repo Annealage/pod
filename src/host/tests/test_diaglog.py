@@ -115,3 +115,18 @@ def test_send_error_detaches_reader():
     diaglog.log("x")
     diaglog.drain()
     assert diaglog._cli is None and r.closed
+
+
+def test_reader_reset_is_detected_while_idle():
+    class Reset(FakeReader):
+        def recv(self, n):
+            raise OSError(104, "ECONNRESET")
+
+    class Quiet(FakeReader):
+        def recv(self, n):
+            raise OSError(11, "EAGAIN")
+
+    diaglog._cli = Reset()
+    assert diaglog._reader_gone() is True
+    diaglog._cli = Quiet()
+    assert diaglog._reader_gone() is False
