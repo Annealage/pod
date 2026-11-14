@@ -311,51 +311,52 @@ def test_uninit_after_reset_is_skipped_and_the_reset_error_survives(monkeypatch)
 
 
 class _DropCM(_CallCM):
-    """DHCSR reads fail until the link is re-synced."""
-
     def __init__(self):
         super().__init__([0])
-        self.up = False
         self.reset_halted = 0
-
-    def read_dhcsr(self):
-        if not self.up:
-            raise _swd_dap.TransferError("write_ap 0x0: ack=7")
-        return 0
 
     def reset_and_halt(self):
         self.reset_halted += 1
 
 
 class _DropAP(_FakeAP):
-    def __init__(self, cm):
+    def __init__(self):
         super().__init__()
-        self.cm = cm
         self.timeout = None
 
     def reconnect(self, timeout_ms=500):
         self.timeout = timeout_ms
-        self.cm.up = True
 
 
-def test_relink_resyncs_a_port_that_died_after_uninit(monkeypatch):
-    # RT1052: SWD answers ack=7 right after UnInit(program). The flasher must
-    # re-sync, reset-halt and mark the blob for re-upload instead of failing.
+def _dropping(up_after):
+    """fn that raises ack=7 until reconnect() was called."""
     cm = _DropCM()
-    ap = _DropAP(cm)
+    ap = _DropAP()
     f = flm.FLMFlasher(ap, cm, _UNIFORM)
     f._loaded = True
-    f._relink()
+    calls = []
+
+    def fn():
+        calls.append(1)
+        if ap.timeout is None:
+            raise _swd_dap.TransferError("write_ap 0x0: ack=7")
+        return "done"
+    return f, ap, cm, fn, calls
+
+
+def test_resilient_resyncs_a_port_that_died_after_uninit():
+    # RT1052: SWD answers ack=7 after UnInit(program). The access that follows
+    # must re-sync, reset-halt, mark the blob for re-upload and run again.
+    f, ap, cm, fn, calls = _dropping(None)
+    assert f._resilient(fn) == "done"
     assert ap.timeout == flm._RELINK_MS
     assert cm.reset_halted == 1
     assert f._loaded is False
+    assert len(calls) == 2
 
 
-def test_relink_is_a_single_read_on_a_healthy_port(monkeypatch):
-    cm = _DropCM()
-    cm.up = True
-    ap = _DropAP(cm)
-    f = flm.FLMFlasher(ap, cm, _UNIFORM)
-    f._loaded = True
-    f._relink()
-    assert ap.timeout is None and f._loaded is True
+def test_resilient_does_not_touch_a_healthy_port():
+    f, ap, cm, fn, calls = _dropping(None)
+    ap.timeout = 0                      # already "up"
+    assert f._resilient(fn) == "done"
+    assert cm.reset_halted == 0 and f._loaded is True and len(calls) == 1

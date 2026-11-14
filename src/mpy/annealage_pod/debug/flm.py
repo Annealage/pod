@@ -183,13 +183,15 @@ class FLMFlasher:
         return rc
 
     def init(self, fnc, addr=None, clk=0):
-        a = self.algo
-        self.load()
-        if "pc_init" in a:
-            base = a["flash_base"] if addr is None else addr
-            r = self._call(a["pc_init"], base, clk, fnc)
-            if r:
-                raise FLMError("Init(fnc=%d) returned %d" % (fnc, r))
+        def _init():
+            a = self.algo
+            self.load()
+            if "pc_init" in a:
+                base = a["flash_base"] if addr is None else addr
+                r = self._call(a["pc_init"], base, clk, fnc)
+                if r:
+                    raise FLMError("Init(fnc=%d) returned %d" % (fnc, r))
+        self._resilient(_init)
 
     def uninit(self, fnc):
         # After a reset or timeout the algorithm's state is gone, so UnInit can
@@ -198,23 +200,23 @@ class FLMFlasher:
             return
         if "pc_unInit" in self.algo:
             self._call(self.algo["pc_unInit"], fnc)
-            self._relink()
 
-    def _relink(self):
-        # Some algorithms' UnInit leaves the debug port dead or resets the
-        # target (i.MX RT1052 FlexSPI: SWD answers ack=7 right after
-        # UnInit(program)). Probe the port; if it is gone, re-sync the line
-        # (up to _RELINK_MS), reset-halt the core and mark the algorithm blob
-        # for re-upload. A healthy port costs one DHCSR read.
+    def _resilient(self, fn):
+        # Some algorithms' UnInit leaves the debug port dead for a while, or
+        # resets the target (i.MX RT1052 FlexSPI: SWD answers ack=7 from
+        # shortly after UnInit(program) returns). The first access that follows
+        # an UnInit (the next Init, or the verify) runs through here: on a
+        # dropped port it re-syncs the line (up to _RELINK_MS), reset-halts the
+        # core, marks the algorithm blob for re-upload and runs fn once more.
         try:
-            self.cm.read_dhcsr()
-            return
+            return fn()
         except TransferError as e:
             diaglog.log("relink", err=str(e).replace(" ", "_"))
         self.ap.reconnect(timeout_ms=_RELINK_MS)
         self.cm.reset_and_halt()
         self._loaded = False
         diaglog.log("relink_ok")
+        return fn()
 
     def erase_sector(self, addr):
         r = self._call(self.algo["pc_erase_sector"], addr,
@@ -309,7 +311,7 @@ class FLMFlasher:
             self.written += len(chunk)
         self.uninit(2)
         if verify:
-            self.verify(addr, data)
+            self._resilient(lambda: self.verify(addr, data))
         return True
 
     def verify(self, addr, data, chunk_words=256):
