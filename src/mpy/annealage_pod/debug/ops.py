@@ -18,7 +18,7 @@ import struct
 import time
 
 from . import swd_dap, swd_pio, netutil, dbgsrv
-from .. import _rp2_pinmap, holders
+from .. import _rp2_pinmap, holders, diaglog
 
 _dp = None
 _ap = None
@@ -37,13 +37,19 @@ class SwdBusy(Exception):
     plain traceback that client._classify_exec_failure recognises and turns
     into a busy PodExecError instead of a raw exception dump."""
 
-    def __init__(self, holder):
+    def __init__(self, holder, sticky=False):
         self.holder = holder
         who = holder.get("caller", "unknown")
         age = holder.get("since_s")
-        super().__init__(
-            "annealage-pod: SWD BUSY - held by %s%s"
-            % (who, (" %ds ago" % age) if age is not None else ""))
+        if sticky:
+            # The lease is already released; only the sticky window refuses.
+            msg = ("annealage-pod: SWD BUSY - used by %s %ds ago, lease "
+                   "released; retry after the sticky window (%ds)"
+                   % (who, age, STICKY_S))
+        else:
+            msg = ("annealage-pod: SWD BUSY - held by %s%s"
+                   % (who, (" %ds ago" % age) if age is not None else ""))
+        super().__init__(msg)
 
 
 # How long a caller's SWD use keeps a DIFFERENT caller out after the call that
@@ -77,7 +83,8 @@ def _guard_enter(caller, op):
     if _last is not None:
         last_caller, last_ms, _op = _last
         if last_caller != caller and holders.age_s(last_ms) < STICKY_S:
-            raise SwdBusy({"caller": last_caller, "since_s": holders.age_s(last_ms)})
+            raise SwdBusy({"caller": last_caller, "since_s": holders.age_s(last_ms)},
+                          sticky=True)
     holders.note("swd", caller, op)
     _last = (caller, holders.now_ms(), op)
 
@@ -219,11 +226,17 @@ def _require_flm():
 
 
 def _flm_begin(flm_fl):
-    # Re-upload the algorithm into target SRAM at the start of an FLM operation.
-    # FLMFlasher.load() is idempotent so a multi-page program does not re-upload
-    # per page, but every operation ends by resuming the DUT, which then runs its
-    # own firmware over the load region - so each operation starts from a fresh
-    # copy rather than trusting the one the previous operation left behind.
+    # Reset-and-halt the core, then upload the algorithm into target SRAM. The
+    # CMSIS Init entry point expects a core fresh out of reset: halting a running
+    # application mid-flight leaves its peripherals live (watchdogs, clocks, DMA)
+    # and the algorithm can be reset or starved under it. The reset vector catch
+    # stops the core before the application's first instruction. The algorithm is
+    # reloaded because the reset and any earlier resume let the DUT run its own
+    # firmware over the load region.
+    flm_fl.cm.reset_and_halt()
+    # Reading DHCSR clears the reset-status bit the catch left set, so a later
+    # algorithm call reports only resets that happen during it.
+    diaglog.log("flm_begin", dhcsr=diaglog.h(flm_fl.cm.read_dhcsr()))
     flm_fl.reload()
 
 
@@ -249,6 +262,33 @@ def _flm_restore(cm):
     # which is also the right outcome after a fresh flash or erase.
     cm.sysreset()
     cm.resume()
+
+
+def _flm_finish(cm, err, touched):
+    # End an FLM operation. Success, or a failure before any flash was touched:
+    # restart the DUT's firmware (_flm_restore). A failure after flash was
+    # touched: reset-and-halt and leave the core halted, so a half-written image
+    # is not booted and SWD liveness is proven or reported. Returns (err, state);
+    # state = {"halted": bool, "swd": "ok" | <error>}. A restore error is
+    # reported rather than swallowed.
+    state = {"halted": False, "swd": "ok"}
+    try:
+        if err is not None and touched:
+            cm.reset_and_halt()
+            state["halted"] = True
+        else:
+            _flm_restore(cm)
+    except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+        state["swd"] = repr(e)
+        if err is None:
+            err = repr(e)
+    diaglog.log("flm_end", ok=int(err is None), touched=int(bool(touched)),
+                halted=int(state["halted"]), swd=repr(state["swd"]))
+    if err is not None:
+        # Last events, for a caller that has no log connection open.
+        state["log"] = diaglog.tail(20)
+    diaglog.drain()
+    return err, state
 
 
 def _flm_program_file(flm_fl, addr, fileobj, verify):
@@ -320,17 +360,20 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
     dp, ap, cm = _ensure(clkdiv)
     fl = _require_flm()
     f = open(path, "rb")
+    ok = False
     try:
         t0 = time.ticks_ms()
         n = _flm_program_file(fl, addr, f, verify)
         dt = time.ticks_diff(time.ticks_ms(), t0)
+        ok = True
     finally:
         f.close()
-        # In the finally, not after it: a failed program must not skip the
-        # restore and leave the DUT parked on the algorithm's own breakpoint -
-        # exactly the state gap 1 exists to eliminate, and the one most likely
-        # to be misread as a dead DUT rather than a failed flash.
-        _flm_restore(cm)
+        # In the finally, not after it: a failed program must not leave the DUT
+        # parked on the algorithm's own breakpoint. A failure leaves the core
+        # halted at the reset vector (_flm_finish); the exception propagates.
+        err, _state = _flm_finish(cm, None if ok else "flash_file failed", True)
+        if ok and err is not None:
+            raise RuntimeError(err)
     return {"ok": True, "addr": addr, "bytes": n, "ms": dt}
 
 
@@ -348,11 +391,16 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     # marginal, so this single-buffer-plus-lwIP form is used.)
     import socket
 
+    diaglog.log("flash_stream", addr=diaglog.h(addr), len=total_len, chunk=chunk)
     dp, ap, cm = _ensure(clkdiv)
     fl = _require_flm()
     _flm_begin(fl)
     page = fl.page_size
     err = None
+    # Flash touched so far: erase range attempted, whether it completed, and
+    # bytes programmed. Reported on every result so a failure names the damage.
+    prog = {"erase_start": None, "erase_len": 0, "erase_complete": False,
+            "programmed": 0}
 
     # AF_INET6 + "::" = dual-stack (v4+v6) via modlwip's listen() promotion.
     srv = socket.socket(socket.AF_INET6)
@@ -367,7 +415,12 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
         # in TCP while we erase)
         start = addr & ~(page - 1)
         span = ((addr & (page - 1)) + total_len + page - 1) & ~(page - 1)
+        prog["erase_start"] = start
+        prog["erase_len"] = span
+        diaglog.log("erase_start", addr=diaglog.h(start), len=span)
         _flm_erase_range(fl, start, span)
+        prog["erase_complete"] = True
+        diaglog.log("erase_done", addr=diaglog.h(start), len=span)
 
         buf = bytearray(chunk)
         mv = memoryview(buf)
@@ -382,6 +435,8 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
             fl.program(a, bytes(mv[:got]), erase=False, verify=verify)
             a += got
             left -= got
+            prog["programmed"] += got
+            diaglog.drain()
     except Exception as e:  # noqa: BLE001 - return as a result, not a raise
         err = repr(e)
     finally:
@@ -392,12 +447,13 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
                 pass
             cl.close()
         srv.close()
-        try:
-            _flm_restore(cm)
-        except Exception as e:  # noqa: BLE001 - return as a result, not a raise
-            if err is None:
-                err = repr(e)
-    return {"ok": err is None, "addr": addr, "bytes": total_len, "err": err}
+    err, state = _flm_finish(cm, err, prog["erase_start"] is not None)
+    prog["ok"] = err is None
+    prog["addr"] = addr
+    prog["bytes"] = prog["programmed"]
+    prog["err"] = err
+    prog["state"] = state
+    return prog
 
 
 @_guarded('erase_all')
@@ -417,21 +473,14 @@ def erase_all(clkdiv=swd_pio.DEFAULT_CLKDIV):
     fl = _require_flm()
     err = None
     t0 = time.ticks_ms()
+    _flm_begin(fl)
     try:
-        if not cm.is_halted():
-            cm.halt()
-        _flm_begin(fl)
         fl.erase_all()
     except Exception as e:  # noqa: BLE001 - return as a result, not a raise
         err = repr(e)
-    finally:
-        try:
-            _flm_restore(cm)
-        except Exception as e:  # noqa: BLE001 - return as a result, not a raise
-            if err is None:
-                err = repr(e)
+    err, state = _flm_finish(cm, err, True)
     dt = time.ticks_diff(time.ticks_ms(), t0)
-    return {"ok": err is None, "ms": dt, "err": err}
+    return {"ok": err is None, "ms": dt, "err": err, "state": state}
 
 
 @_guarded('write_mem_stream')

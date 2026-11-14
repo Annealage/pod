@@ -99,7 +99,7 @@ def pod_name():
     return _POD_NAME
 
 
-def _advertise_mdns(repl_port, uart_port=None, control_port=None):
+def _advertise_mdns(repl_port, uart_port=None, control_port=None, log_port=None):
     # Advertise a browsable service via the native lwIP mDNS responder. Guarded
     # so any failure (missing API, responder not ready) does not stop the REPL.
     # uart_port: include the "uart-port" TXT key only when a bound port is
@@ -123,6 +123,8 @@ def _advertise_mdns(repl_port, uart_port=None, control_port=None):
         txt["uart-port"] = str(uart_port)
     if control_port is not None:
         txt["control-port"] = str(control_port)
+    if log_port is not None:
+        txt["log-port"] = str(log_port)
     try:
         slot = network.mdns_add_service(
             pod_name(), "_annealage-pod", "tcp", repl_port, txt=txt
@@ -136,7 +138,7 @@ def _advertise_mdns(repl_port, uart_port=None, control_port=None):
 
 
 async def _wifi_supervisor(wlan, ssid, pw, port, uart_port=None,
-                           control_port=None):
+                           control_port=None, log_port=None):
     # Connect, keep the link up, and (re)advertise mDNS on each (re)connect. Runs
     # forever and is exception-guarded so a transient radio error can never kill
     # the pod's only management channel. The first iteration attempts the connect
@@ -152,7 +154,7 @@ async def _wifi_supervisor(wlan, ssid, pw, port, uart_port=None,
                 _pm_none(wlan)  # a reconnect may have reset power-save
                 try:
                     print("netboot: Wi-Fi (re)connected", wlan.ifconfig()[0])
-                    _advertise_mdns(port, uart_port, control_port)
+                    _advertise_mdns(port, uart_port, control_port, log_port)
                 except Exception:
                     pass
             elif not up and time.ticks_diff(time.ticks_ms(), last_attempt) > _WIFI_RETRY_MS:
@@ -389,13 +391,24 @@ async def main():
             sys.print_exception(_e)
             print("netboot: control listener unavailable")
 
+        # Debug event log listener: same bind-then-advertise contract.
+        _dl = None
+        log_port = None
+        try:
+            from annealage_pod import diaglog as _dl
+            log_port = _dl.bind(
+                getattr(config, "LOG_PORT", 8268) if config else 8268)
+        except Exception as _e:
+            sys.print_exception(_e)
+            print("netboot: debug log listener unavailable")
+
         # Do NOT block boot on the connect: a slow or flaky AP would delay the
         # REPL, the pod's only management channel. The supervisor drives the
         # connect on its first iteration and retries forever; the accept loop
         # binds the REPL socket immediately so the pod is reachable as soon as the
         # link is up.
         asyncio.create_task(_wifi_supervisor(wlan, ssid, pw, port, uart_port,
-                                             control_port))
+                                             control_port, log_port))
         asyncio.create_task(_repl_accept(port))
         if uart_port is not None:
             asyncio.create_task(_ub.serve(uart_port, uart_cfg))
@@ -406,6 +419,10 @@ async def main():
             asyncio.create_task(_ctl.serve(control_port))
         else:
             print("netboot: control listener bind failed, not advertised")
+        if log_port is not None:
+            asyncio.create_task(_dl.serve(log_port))
+        else:
+            print("netboot: debug log listener bind failed, not advertised")
         print("netboot: single-core runtime, Wi-Fi supervisor + REPL on port", port)
     else:
         print("netboot: no config.py/WIFI_SSID, REPL on UART only")

@@ -38,7 +38,8 @@
 
 import time
 
-from .swd_dap import S_HALT, DHCSR, DBGKEY, C_DEBUGEN, C_HALT, C_MASKINTS
+from .. import diaglog
+from .swd_dap import S_HALT, S_RESET_ST, DHCSR, DBGKEY, C_DEBUGEN, C_HALT, C_MASKINTS
 
 
 class FLMError(Exception):
@@ -143,13 +144,32 @@ class FLMFlasher:
         # the same write that clears C_HALT is UNPREDICTABLE (ARMv7-M), so do it
         # in two writes.
         self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_HALT | C_MASKINTS)
+        # DHCSR.S_RESET_ST is sticky and cleared by a read: read it now so a
+        # set bit after the resume means the target reset during this call
+        # (a watchdog, a brown-out), which the algorithm cannot survive.
+        rst_before = bool(cm.read_dhcsr() & S_RESET_ST)
         self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_MASKINTS)
         t0 = time.ticks_ms()
-        while not (cm.read_dhcsr() & S_HALT):
+        while True:
+            d = cm.read_dhcsr()
+            if d & S_RESET_ST:
+                diaglog.log("algo_reset", pc=diaglog.h(pc), r0=diaglog.h(r0),
+                            dhcsr=diaglog.h(d),
+                            ms=time.ticks_diff(time.ticks_ms(), t0))
+                raise FLMError("target reset during algo call at pc=0x%08x" % pc)
+            if d & S_HALT:
+                break
             if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
+                diaglog.log("algo_timeout", pc=diaglog.h(pc), r0=diaglog.h(r0),
+                            dhcsr=diaglog.h(d), ms=timeout_ms)
                 cm.halt()
                 raise FLMError("algo call timed out at pc=0x%08x" % pc)
-        return cm.read_core_reg(0)
+        rc = cm.read_core_reg(0)
+        diaglog.log("algo", pc=diaglog.h(pc), r0=diaglog.h(r0), r1=diaglog.h(r1),
+                    rc=rc, rst_before=int(rst_before),
+                    ms=time.ticks_diff(time.ticks_ms(), t0))
+        diaglog.drain()
+        return rc
 
     def init(self, fnc, addr=None, clk=0):
         a = self.algo

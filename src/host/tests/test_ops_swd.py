@@ -31,7 +31,8 @@ for _name in ("annealage_pod.debug.swd_dap",
 _swd_dap_stub = sys.modules["annealage_pod.debug.swd_dap"]
 for _const, _val in (("DHCSR", 0xE000EDF0), ("DBGKEY", 0xA05F << 16),
                      ("C_DEBUGEN", 1 << 0), ("C_HALT", 1 << 1),
-                     ("C_MASKINTS", 1 << 3), ("S_HALT", 1 << 17)):
+                     ("C_MASKINTS", 1 << 3), ("S_HALT", 1 << 17),
+                     ("S_RESET_ST", 1 << 25)):
     setattr(_swd_dap_stub, _const, _val)
 
 # ops imports swd_pio directly for DEFAULT_CLKDIV (used in its entry-point
@@ -73,6 +74,7 @@ class _FakeCM:
         self._dhcsr = dhcsr
         self.written = {}
         self.sysreset_called = False
+        self.reset_halt_called = False
 
     def is_halted(self):
         return self._halted
@@ -86,6 +88,10 @@ class _FakeCM:
     def sysreset(self):
         self.sysreset_called = True
         self._halted = False
+
+    def reset_and_halt(self):
+        self.reset_halt_called = True
+        self._halted = True
 
     def read_dhcsr(self):
         return self._dhcsr
@@ -349,7 +355,7 @@ class TestFlmRestore:
         cm.sysreset = _boom
         _patch_session(monkeypatch, cm=cm)
         fake_flasher = types.SimpleNamespace(
-            reload=lambda: None, erase_all=lambda: None)
+            cm=cm, reload=lambda: None, erase_all=lambda: None)
         monkeypatch.setattr(ops, "_require_flm", lambda: fake_flasher)
 
         result = ops.erase_all()
@@ -393,36 +399,38 @@ class TestFlmRestore:
 
     def test_erase_all_erase_and_restore_both_failing_reports_the_erase_error(
             self, monkeypatch):
-        # The finally's "if err is None" guard must keep the erase's own
-        # error rather than let a subsequent restore failure overwrite it -
-        # the caller needs to know the erase failed, not just that the
-        # restore afterward also failed.
+        # The erase's own error must survive a subsequent reset-and-halt
+        # failure; the SWD failure is reported in state instead.
         monkeypatch.setattr(ops, "time", types.SimpleNamespace(
             ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
         cm = _FakeCM()
+        calls = []
 
-        def _boom():
-            raise RuntimeError("sysreset failed too")
-        cm.sysreset = _boom
+        def _halt_boom():
+            calls.append(1)
+            if len(calls) > 1:       # first call is _flm_begin's
+                raise RuntimeError("reset-and-halt failed too")
+            cm._halted = True
+        cm.reset_and_halt = _halt_boom
         _patch_session(monkeypatch, cm=cm)
 
         def _erase_boom():
             raise RuntimeError("erase failed")
         fake_flasher = types.SimpleNamespace(
-            reload=lambda: None, erase_all=_erase_boom)
+            cm=cm, reload=lambda: None, erase_all=_erase_boom)
         monkeypatch.setattr(ops, "_require_flm", lambda: fake_flasher)
 
         result = ops.erase_all()
 
         assert result["ok"] is False
         assert "erase failed" in result["err"]
-        assert "sysreset failed too" not in result["err"]
+        assert "reset-and-halt failed too" not in result["err"]
+        assert "reset-and-halt failed too" in result["state"]["swd"]
 
-    def test_flash_file_restores_even_when_programming_raises(
+    def test_flash_file_failure_leaves_core_halted_at_reset(
             self, monkeypatch, tmp_path):
-        # The bug this closes: _flm_restore used to sit after the try/finally
-        # that only closed the file, so a raising program left the DUT parked
-        # on the algorithm's own breakpoint with no restore attempt at all.
+        # A failed program must not leave the DUT parked on the algorithm's
+        # breakpoint, and must not boot the half-written image.
         monkeypatch.setattr(ops, "time", types.SimpleNamespace(
             ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
         cm = _patch_session(monkeypatch, cm=_FakeCM())
@@ -438,7 +446,8 @@ class TestFlmRestore:
         with pytest.raises(RuntimeError, match="program failed"):
             ops.flash_file(0x1000, str(img))
 
-        assert cm.sysreset_called is True
+        assert cm.reset_halt_called is True
+        assert cm.is_halted() is True
 
     def test_flash_stream_restore_failure_is_reported_not_swallowed(
             self, monkeypatch):
@@ -474,6 +483,40 @@ class TestFlmRestore:
 
         assert "sysreset failed" in result["err"]
 
+    def test_flash_stream_failure_reports_progress_and_leaves_core_halted(
+            self, monkeypatch):
+        cm = _FakeCM()
+        _patch_session(monkeypatch, cm=cm)
+        calls = []
+
+        def _program(addr, data, erase, verify):
+            calls.append(addr)
+            if len(calls) == 2:
+                raise RuntimeError("write_dp 0x8: ack=7")
+        fake_flasher = types.SimpleNamespace(page_size=64, program=_program)
+        monkeypatch.setattr(ops, "_require_flm", lambda: fake_flasher)
+        monkeypatch.setattr(ops, "_flm_begin", lambda fl: None)
+        monkeypatch.setattr(ops, "_flm_erase_range", lambda fl, a, n: None)
+        monkeypatch.setattr(
+            ops.netutil, "accept",
+            lambda srv, timeout: (types.SimpleNamespace(close=lambda: None), None),
+            raising=False)
+        monkeypatch.setattr(ops.netutil, "recv_into", lambda cl, buf: len(buf),
+                            raising=False)
+        monkeypatch.setattr(ops.netutil, "send_all", lambda *a, **k: None,
+                            raising=False)
+
+        result = ops.flash_stream(0x1000, 8192, port=0, chunk=4096)
+
+        assert result["ok"] is False
+        assert result["programmed"] == 4096 and result["bytes"] == 4096
+        assert result["erase_start"] == 0x1000 and result["erase_len"] == 8192
+        assert result["erase_complete"] is True
+        assert result["state"]["halted"] is True and result["state"]["swd"] == "ok"
+        assert any("flm_end ok=0" in ln for ln in result["state"]["log"])
+        assert cm.reset_halt_called is True
+        assert cm.is_halted() is True     # not resumed into a half-written image
+
 
 class TestSwdGuard:
     """The phase-7 re-entrancy guard (conflict-legibility.md item 5): a plain
@@ -502,14 +545,16 @@ class TestSwdGuard:
         # Held right now, never exited: the plain-mutex half of the guard, not
         # the sticky one - refused with no regard for elapsed time.
         ops._guard_enter("agent-a", "reset")
-        with pytest.raises(ops.SwdBusy, match="agent-a"):
+        with pytest.raises(ops.SwdBusy, match="held by agent-a"):
             ops._guard_enter("agent-b", "reset")
 
     def test_a_different_caller_right_after_exit_is_still_refused(self, fake_clock):
         ops._guard_enter("agent-a", "reset")
         ops._guard_exit("agent-a")
-        with pytest.raises(ops.SwdBusy, match="agent-a"):
+        with pytest.raises(ops.SwdBusy, match="used by agent-a .*lease released") as exc:
             ops._guard_enter("agent-b", "flash_file")
+        assert "held by" not in str(exc.value)
+        assert exc.value.holder["caller"] == "agent-a"
 
     def test_the_same_caller_reconnecting_is_refreshed_not_refused(self, fake_clock):
         ops._guard_enter("agent-a", "reset")

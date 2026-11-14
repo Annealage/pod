@@ -30,6 +30,7 @@ _swd_dap.C_DEBUGEN = 1 << 0
 _swd_dap.C_HALT = 1 << 1
 _swd_dap.C_MASKINTS = 1 << 3
 _swd_dap.S_HALT = 1 << 17
+_swd_dap.S_RESET_ST = 1 << 25
 
 import annealage_pod.debug.flm as flm          # noqa: E402
 
@@ -249,3 +250,44 @@ def test_erase_all_erasechip_timeout_scales_by_the_non_uniform_sector_count():
     n_sectors = f._sector_count(algo["flash_base"], algo["flash_size"])
     assert (algo["pc_eraseAll"], 100 * n_sectors) in f._call.calls
     assert n_sectors > 1        # exercises the non-uniform stepping, not a fluke
+
+
+# ── algorithm call: target reset detection ───────────────────────────────
+
+class _CallCM:
+    """Core stand-in whose DHCSR reads follow a script (S_RESET_ST = 1 << 25,
+    S_HALT = 1 << 17); the last value repeats."""
+
+    def __init__(self, dhcsr_script):
+        self.script = list(dhcsr_script)
+
+    def write_core_reg(self, regsel, value):
+        pass
+
+    def read_dhcsr(self):
+        return self.script.pop(0) if len(self.script) > 1 else self.script[0]
+
+    def read_core_reg(self, regsel):
+        return 0
+
+    def halt(self):
+        pass
+
+
+def _call_flasher(script, monkeypatch):
+    monkeypatch.setattr(flm, "time", types.SimpleNamespace(
+        ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
+    return flm.FLMFlasher(_FakeAP(), _CallCM(script), _UNIFORM)
+
+
+def test_call_raises_when_target_resets_during_algorithm(monkeypatch):
+    # First read clears the pre-call sticky bit; the next shows a new reset.
+    f = _call_flasher([0, 1 << 25], monkeypatch)
+    with pytest.raises(flm.FLMError, match="target reset during algo call"):
+        f._call(0x20000061, 0x1000)
+
+
+def test_call_ignores_reset_bit_left_before_the_call(monkeypatch):
+    # Set before resume (read clears it), then the algorithm halts normally.
+    f = _call_flasher([1 << 25, 0, 1 << 17], monkeypatch)
+    assert f._call(0x20000061, 0x1000) == 0

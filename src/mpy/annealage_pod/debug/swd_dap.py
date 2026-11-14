@@ -15,6 +15,7 @@
 
 import time
 
+from .. import diaglog
 from . import swd_pio
 from .swd_pio import SWD_OK, SWD_WAIT, SWD_FAULT
 
@@ -79,6 +80,7 @@ C_MASKINTS = 1 << 3
 S_REGRDY = 1 << 16
 S_HALT = 1 << 17
 S_LOCKUP = 1 << 19
+S_RESET_ST = 1 << 25      # core reset since the last DHCSR read (read clears it)
 
 DEMCR_VC_CORERESET = 1 << 0
 DEMCR_TRCENA = 1 << 24
@@ -134,6 +136,7 @@ class TransferError(Exception):
     def __init__(self, msg, ack=None):
         super().__init__(msg)
         self.ack = ack
+        diaglog.log("swd_err", msg=repr(msg))
 
 
 def _ackname(ack):
