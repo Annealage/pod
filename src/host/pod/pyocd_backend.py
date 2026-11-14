@@ -279,7 +279,7 @@ class PyocdBackend(DebugBackend):
     # -- flash --------------------------------------------------------------
 
     def erase_dut(self, clkdiv: int = 0, keep_attached: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, capture_log: bool = True) -> dict:
         t0 = time.time()
         try:
             self._check_algorithm()
@@ -296,7 +296,7 @@ class PyocdBackend(DebugBackend):
     def flash_dut(self, image: str, target: Optional[str] = None,
                   addr: int = 0, verify: bool = True, port: int = 3333,
                   keep_attached: bool = False, mass_erase: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, capture_log: bool = True) -> dict:
         if target and target != self.target_family:
             self.target_family = target
         with open(image, "rb") as f:

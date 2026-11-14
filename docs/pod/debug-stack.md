@@ -81,7 +81,7 @@ calling `ops.*` directly, e.g. from a human at the REPL) is never gated -
 deliberate god-mode, not an oversight.
 
 - `info() -> {dpidr, cpuid, part, flash_kb, ram_kb}` - identify the target.
-- `flash_stream(addr, total_len, port=3333, chunk=4096, verify=True) -> {ok, addr, bytes, err}`
+- `flash_stream(addr, total_len, port=3333, chunk=4096, verify=True) -> {ok, addr, bytes, err, programmed, erase_start, erase_len, erase_complete, state}`
   Open a short-lived TCP receiver on `port`; the host connects and streams the
   image straight into a pod RAM buffer that is erased-once then programmed +
   verified chunk by chunk. Nothing is written to the pod filesystem. This is
@@ -89,6 +89,15 @@ deliberate god-mode, not an oversight.
 - `flash_file(addr, path, verify=True) -> {ok, addr, bytes, ms}`
   Program from a pod-resident file in bounded chunks. Use when the image is
   already on the pod; otherwise prefer `flash_stream` (no filesystem).
+  Every FLM operation (`flash_stream`, `flash_file`, `erase_all`) starts with a
+  reset-and-halt (reset vector catch) so the algorithm's `Init` runs on a core
+  fresh out of reset, before the DUT's application can arm a watchdog or touch
+  peripherals. On success the DUT is reset and resumed. On a failure after flash
+  was touched, the core is left halted at the reset vector (the half-written
+  image is not booted); `state` is `{halted, swd}`, where `swd` is `ok` or the
+  error from the reset-and-halt attempt. `bytes` is the count actually
+  programmed; `erase_start`/`erase_len` give the erased range (partial if
+  `erase_complete` is false). Recover with `dut_reset` or re-flash.
 - `flash_crc(addr, length, clkdiv=16) -> {ok, crc, addr, length, err}` - CRC32 of a
   flash region read back over SWD (MEM-AP block reads, never held whole in RAM).
   The end-to-end integrity check the streaming path lacks: `flash_stream` verifies
@@ -168,6 +177,17 @@ mpremote connect "$DEV" resume exec "import annealage_pod.debug.ops as o; print(
 `flash_stream` / `dump_stream` need a host on the other end of the TCP port, so
 they are normally invoked through `Pod.flash_dut` / `Pod.read_dut` rather than a
 bare `exec` (which would block at `accept`).
+
+`dump_stream` is paced by SWD MEM-AP reads: about 20 KiB/s, so 8 MiB takes about
+7 minutes through `pod dut mem <label> <addr> <len> --out FILE` (the CLI blocks
+until done). The MCP `dut_mem` tool cannot block that long: the MCP client drops
+a tool call after its request timeout (30 s by default; `timeout` in the MCP
+server config or `OMP_MCP_TIMEOUT_MS`). An `out_path` read above 256 KiB
+(262144 bytes, about 13 s) therefore runs as a background job on the host.
+`dut_mem` returns `{job, status: "running", bytes_written, length, out_path}`
+at once, and `dut_mem(label, job=<id>)` polls it until `status` is `done` or
+`failed` (`bytes_written` shows progress; a short read is `failed`). One job per
+label runs at a time, and it holds the pod's REPL slot while it runs.
 
 ## Lower-level API (advanced / bring-up)
 
@@ -308,6 +328,24 @@ cleared) on every path including disconnect. There is also a `gdb` MCP tool.
 Validated on the nRF52840: connect + reset-halt, read registers and memory,
 set an FPB hardware breakpoint that hits, backtrace, single-step, and continue,
 through the pod over Wi-Fi.
+
+## Debug log (pod side)
+
+`annealage_pod.diaglog` keeps a 256-entry RAM ring of text events. `swd_dap` logs every `TransferError` (identical consecutive events collapse into `repeat n=N`), `flm` logs every algorithm call (pc, r0, r1, return code, ms) and `ops` logs operation start, erase range and the end state. The ring survives a reader disconnect, not a pod reset (the boot id in the header changes). It is always on.
+
+`flm._call` reads DHCSR before resuming the algorithm (the read clears `S_RESET_ST`), then fails the call with `target reset during algo call` if the bit is set while polling. A watchdog or brown-out reset mid-algorithm is reported as that, not as a later SWD ack error.
+
+The listener (`LOG_PORT` in `config.py`, default 8268, `log-port` in the mDNS TXT record) accepts one reader and drains the ring without blocking. `flash_stream` and each algorithm call also call `diaglog.drain()`, because a synchronous operation holds the event loop and the listener task cannot run during it. A reader that cannot keep up sees `# dropped N` and never slows the operation. A failed FLM operation also returns the last 20 events in `state.log`.
+
+## Debug log (host side)
+
+The pod serves its debug log on a separate TCP listener (`log-port` in the mDNS TXT record, default 8268), so it can be read while the REPL is held or wedged. One reader at a time: a second connect gets `# busy` and is closed. On connect the pod sends a `# annealage-pod-log v1 boot=<id> now_ms=<ticks_ms>` header, replays its RAM ring, then streams live lines. Event lines are `<seq> <ms> <tag> k=v ...`; `# dropped <N>` marks a gap; other `#` lines are meta. The ring survives a reader disconnect but not a pod reset, which shows as a new boot id.
+
+The host reads it with `pod.podlog.PodLogCapture`, which writes every line to `<label>-<UTC timestamp>.log` under `$ANNEALAGE_POD_LOG_DIR` (default `~/.cache/annealage-pod/logs`) and keeps the last lines in memory. It never raises into its caller: a pod with no listener, an unreachable pod or a busy listener leaves `capture.error` set. It reconnects after a disconnect (skipping events already seen) and notes a boot id change in the file.
+
+- `pod dut flash` / `pod dut erase` (and `dut_flash` / `dut_erase`, `Pod.flash_dut` / `Pod.erase_dut`) capture the log while they run. The result gains `log_file`; a failed result also gains `log_tail` (the last 40 lines) and, when the listener could not be read, `log_error`. Opt out with `--no-log` / `capture_log=false`.
+- `pod log <label> [--seconds N] [--follow] [--out FILE] [--tail N]` prints the backlog and exits once the stream has been idle for 1 s; `--follow` streams until Ctrl-C.
+- `pod_log(label, seconds=2, max_lines=200)` returns `{lines, dropped, boot, error, log_file}`.
 
 ## Limitations
 

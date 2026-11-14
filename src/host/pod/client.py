@@ -25,6 +25,7 @@ import subprocess as _subprocess
 from typing import Callable, List, Optional
 
 from pod import uart as _uart
+from pod import podlog as _podlog
 from pod.backend import DebugBackend, check_write_protect
 from pod.routes import is_local_bench
 from pod.target import TargetResolver
@@ -500,6 +501,53 @@ class Pod(DebugBackend):
         entry = getattr(self, "_entry", None) or {}
         return entry.get("control_port")
 
+    # ── the pod's debug log (its own listener, not the REPL) ──────────────
+
+    # Set by callers that know the registry label, so capture files are named
+    # after it; otherwise the pod's hostname or address is used.
+    log_label: Optional[str] = None
+
+    # Lines of the pod's log attached to a failed flash/erase result.
+    _LOG_TAIL_ON_FAILURE = 40
+
+    def _log_port(self) -> int:
+        entry = getattr(self, "_entry", None) or {}
+        return entry.get("log_port") or _podlog.DEFAULT_LOG_PORT
+
+    def log_capture(self, label: Optional[str] = None, **kwargs):
+        """A PodLogCapture on this pod's log listener (not started).
+
+        The pod is resolved on the capture's reader thread, so a pod without a
+        listener, or unreachable, shows up as capture.error rather than as a
+        delay or an exception here.
+        """
+        port = self._log_port()
+        name = (label or self.log_label or self._resolver.hostname
+                or self._seed_address or "pod")
+        return _podlog.PodLogCapture(
+            lambda: self._resolver.endpoint(port), label=name, **kwargs)
+
+    def _with_log(self, capture_log: bool, op: Callable[[], dict]) -> dict:
+        """Run op() while capturing the pod's debug log to a file.
+
+        The result gains `log_file`; a failed result (ok false) also gains
+        `log_tail`, the last lines the pod logged, and `log_error` when the
+        capture itself could not reach the log listener. The capture never
+        affects op: it tolerates every connect failure.
+        """
+        if not capture_log:
+            return op()
+        with self.log_capture() as cap:
+            result = op()
+        extra = {}
+        if cap.path is not None:
+            extra["log_file"] = str(cap.path)
+        if not result.get("ok"):
+            extra["log_tail"] = cap.tail(self._LOG_TAIL_ON_FAILURE)
+            if cap.error:
+                extra["log_error"] = cap.error
+        return dict(result, **extra)
+
     def usbip_held_by_other(self):
         """Whether the pod's DUT export is imported by someone that is not us.
 
@@ -850,7 +898,8 @@ class Pod(DebugBackend):
         return _last_dict(out)
 
     def erase_dut(self, clkdiv: int = DEFAULT_SWD_CLKDIV,
-                  keep_attached: bool = False, force: bool = False) -> dict:
+                  keep_attached: bool = False, force: bool = False,
+                  capture_log: bool = True) -> dict:
         """Erase the entire DUT flash via the on-pod debug stack.
 
         Runs ops.erase_all() on the pod over the REPL, using the target's
@@ -862,12 +911,18 @@ class Pod(DebugBackend):
         already guard against, so it goes through the same _guard_live_attach:
         detaches a live USB/IP session first (keep_attached=True overrides),
         and refuses when another host holds it unless force=True bumps it.
+
+        While it runs the pod's debug log is captured to a file (capture_log,
+        default on). The result carries log_file; a failed result also carries
+        log_tail, the last lines the pod logged. capture_log=False skips this.
         """
-        stolen = self._guard_live_attach(keep_attached, force=force)
-        result = self._erase_all_on_pod(clkdiv)
-        if stolen:
-            result["stole_from"] = stolen
-        return result
+        def run():
+            stolen = self._guard_live_attach(keep_attached, force=force)
+            result = self._erase_all_on_pod(clkdiv)
+            if stolen:
+                result["stole_from"] = stolen
+            return result
+        return self._with_log(capture_log, run)
 
     def flash_crc(self, addr: int, length: int, clkdiv: int = DEFAULT_SWD_CLKDIV) -> dict:
         """CRC32 of a DUT flash region, read back over SWD (the pod-side
@@ -892,9 +947,15 @@ class Pod(DebugBackend):
                               verify: bool) -> dict:
         """Flash a flash region in <=64KB page-aligned sub-flashes (#35), then
         end-to-end verify the whole region once. Returns {ok, addr, bytes[,
-        verify, err]}. A sub-flash failure stops and names its address."""
+        verify, err, erased, state]}. bytes counts bytes actually programmed.
+        A sub-flash failure stops and names its address; erased lists the
+        [start, end) ranges whose erase was attempted (a failed erase may be
+        partial) and state is the pod's post-failure core/SWD report, so a
+        failed flash never hides flash that was already changed."""
         total = len(data)
         off = 0
+        programmed = 0
+        erased = []
         while off < total:
             sub_start = addr + off
             boundary = ((sub_start // self._FLASH_STREAM_CHUNK) + 1) \
@@ -904,12 +965,26 @@ class Pod(DebugBackend):
             cmd = self._flash_stream_cmd(sub_start, n, port, verify,
                                          caller=self.caller)
             sub = self._stream_region(cmd, data[off:off + n], n, port)
+            programmed += sub.get("programmed", n if sub.get("ok") else 0)
+            if sub.get("erase_start") is not None:
+                erased.append([sub["erase_start"],
+                               sub["erase_start"] + sub["erase_len"]])
             if not sub.get("ok"):
-                return {"ok": False, "addr": addr, "bytes": off,
-                        "err": "flash sub-chunk at 0x%08x failed: %s"
-                               % (sub_start, sub.get("err"))}
+                state = sub.get("state") or {}
+                note = ""
+                if erased:
+                    note = "; erased 0x%08x..0x%08x, programmed %d bytes" % (
+                        erased[0][0], erased[-1][1], programmed)
+                if state.get("halted"):
+                    note += "; DUT left halted at reset (dut_reset or re-flash)"
+                if state.get("swd", "ok") != "ok":
+                    note += "; SWD: %s" % state["swd"]
+                return {"ok": False, "addr": addr, "bytes": programmed,
+                        "erased": erased, "state": state,
+                        "err": "flash sub-chunk at 0x%08x failed: %s%s"
+                               % (sub_start, sub.get("err"), note)}
             off += n
-        result = {"ok": True, "addr": addr, "bytes": total}
+        result = {"ok": True, "addr": addr, "bytes": programmed}
         if verify:
             v = self._verify_flashed(addr, data)
             result["verify"] = v
@@ -950,7 +1025,7 @@ class Pod(DebugBackend):
                   addr: int = 0, verify: bool = True, port: int = 3333,
                   keep_attached: bool = False,
                   mass_erase: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, capture_log: bool = True) -> dict:
         """Flash a firmware image to the DUT, streamed into pod RAM (no pod FS).
 
         The pod runs a TCP receiver that double-buffers the image into two RAM
@@ -997,7 +1072,17 @@ class Pod(DebugBackend):
         wedges the pod); pass keep_attached=True to override. Refuses when
         another host holds that attachment, naming it, unless force=True bumps
         it; a forced bump adds stole_from to the result.
+
+        While it runs the pod's debug log is captured to a file (capture_log,
+        default on). The result carries log_file; a failed result also carries
+        log_tail, the last lines the pod logged. capture_log=False skips this.
         """
+        return self._with_log(capture_log, lambda: self._flash_dut_run(
+            image, target, addr, verify, port, keep_attached, mass_erase,
+            force))
+
+    def _flash_dut_run(self, image, target, addr, verify, port, keep_attached,
+                       mass_erase, force) -> dict:
         from pod.elf_loader import is_elf
 
         stolen = self._guard_live_attach(keep_attached, force=force)

@@ -27,11 +27,11 @@ class DebugBackend(ABC):
     def flash_dut(self, image: str, target: Optional[str] = None,
                   addr: int = 0, verify: bool = True, port: int = 3333,
                   keep_attached: bool = False, mass_erase: bool = False,
-                  force: bool = False) -> dict: ...
+                  force: bool = False, capture_log: bool = True) -> dict: ...
 
     @abstractmethod
     def erase_dut(self, clkdiv: int = 0, keep_attached: bool = False,
-                  force: bool = False) -> dict: ...
+                  force: bool = False, capture_log: bool = True) -> dict: ...
 
     @abstractmethod
     def reset_dut(self, mode: str = "sysreset", keep_attached: bool = False,

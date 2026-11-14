@@ -480,6 +480,43 @@ def cmd_info(args):
     return 0
 
 
+def cmd_log(args):
+    """Print the pod's debug log: the pod's ring backlog, then live lines.
+
+    Without --follow it reads until the stream has been idle for a second (or
+    --seconds elapse) and prints the last --tail lines. With --follow it prints
+    each line as it arrives until Ctrl-C.
+    """
+    import time
+    entry = _require_pod(args.label)
+    pod = Pod.from_entry(entry)
+    on_line = (lambda line: print(line, flush=True)) if args.follow else None
+    with pod.log_capture(label=args.label, path=args.out, on_line=on_line,
+                         max_lines=max(args.tail, 1)) as cap:
+        try:
+            if args.follow:
+                deadline = (time.monotonic() + args.seconds
+                            if args.seconds is not None else None)
+                while not cap.finished and (
+                        deadline is None or time.monotonic() < deadline):
+                    time.sleep(0.2)
+            elif args.seconds is not None:
+                time.sleep(args.seconds)
+            else:
+                cap.wait_idle(idle=1.0, timeout=15.0)
+        except KeyboardInterrupt:
+            pass
+    lines = [] if args.follow else cap.tail(args.tail)
+    for line in lines:
+        print(line)
+    if cap.error and not cap.boot:
+        print(f"pod log: {cap.error}", file=sys.stderr)
+        return 1
+    if cap.path is not None:
+        print(f"pod log: saved to {cap.path}", file=sys.stderr)
+    return 0
+
+
 def cmd_pins(args):
     """Show the pod's own DUT-facing pin assignments (live, or cached)."""
     entry = _require_pod(args.label)
@@ -765,7 +802,7 @@ def cmd_dut_flash(args):
         result = pod.flash_dut(args.image, target=args.target, addr=addr,
                                keep_attached=args.keep_attached,
                                mass_erase=args.mass_erase,
-                               force=args.force)
+                               force=args.force, capture_log=not args.no_log)
     except PodConflictError as exc:
         print(f"pod dut flash: {exc}", file=sys.stderr)
         return 1
@@ -778,7 +815,8 @@ def cmd_dut_erase(args):
     entry = _require_pod(args.label)
     pod = debug_backend(entry)
     try:
-        result = pod.erase_dut(keep_attached=args.keep_attached, force=args.force)
+        result = pod.erase_dut(keep_attached=args.keep_attached, force=args.force,
+                               capture_log=not args.no_log)
     except PodConflictError as exc:
         print(f"pod dut erase: {exc}", file=sys.stderr)
         return 1
@@ -1397,6 +1435,22 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
     p.add_argument("src", help="Source path (use ':path' for pod-side)")
     p.add_argument("dst", help="Destination path (use ':path' for pod-side)")
 
+    # log (the pod's debug-log listener)
+    p = sub.add_parser(
+        "log", help="Print the pod's debug log (ring backlog, then live with --follow)")
+    p.add_argument("label")
+    p.add_argument("--seconds", type=float, default=None, metavar="N",
+                   help="Capture for N seconds (default: until the stream is "
+                        "idle for 1 s; with --follow, until Ctrl-C)")
+    p.add_argument("--follow", action="store_true",
+                   help="Stream lines as they arrive until Ctrl-C")
+    p.add_argument("--out", default=None, metavar="FILE",
+                   help="Write the capture to FILE (default: a file under the "
+                        "pod log directory)")
+    p.add_argument("--tail", type=int, default=200, metavar="N",
+                   help="Print only the last N lines (default: 200; ignored "
+                        "with --follow)")
+
     # pins
     p = sub.add_parser("pins",
                        help="Show the pod's own DUT-facing pin assignments")
@@ -1506,6 +1560,8 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
                    help="Erase the entire DUT flash before programming")
     p.add_argument("--force", action="store_true",
                    help="Bump another caller's USB/IP session instead of refusing")
+    p.add_argument("--no-log", action="store_true", dest="no_log",
+                   help="Do not capture the pod's debug log during the flash")
 
     # dut erase
     p = dut_sub.add_parser("erase", help="Erase the entire DUT flash via the pod")
@@ -1514,6 +1570,8 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
                    help="Do not detach a live USB/IP session first (risks a wedge)")
     p.add_argument("--force", action="store_true",
                    help="Bump another caller's USB/IP session instead of refusing")
+    p.add_argument("--no-log", action="store_true", dest="no_log",
+                   help="Do not capture the pod's debug log during the erase")
 
     # dut reset
     p = dut_sub.add_parser("reset", help="Reset the DUT via the pod")
@@ -1780,6 +1838,7 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
         "mount": cmd_mount,
         "cp": cmd_cp,
         "pins": cmd_pins,
+        "log": cmd_log,
         "flm": cmd_flm,
         "install-udev": cmd_install_udev,
         "open": cmd_repl,

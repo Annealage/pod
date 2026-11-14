@@ -23,6 +23,8 @@ keys:
   gdb_port    - GDB debug-command server port (int or None)
   control_port - holder/status listener port (int or None; absent on a pod
                 whose firmware predates it, which is how a caller tells)
+  log_port    - debug-log listener port (int or None; absent on a pod whose
+                firmware predates it)
   carrier_id  - carrier board identifier string (may be empty)
   mp_version  - MicroPython version string (may be empty)
 """
@@ -78,6 +80,7 @@ class PodInfo:
     uart_port: Optional[int] = None
     gdb_port: Optional[int] = None
     control_port: Optional[int] = None
+    log_port: Optional[int] = None
     carrier_id: str = ""
     mp_version: str = ""
     hostname: str = ""
@@ -107,6 +110,7 @@ class PodInfo:
             "uart_port": self.uart_port,
             "gdb_port": self.gdb_port,
             "control_port": self.control_port,
+            "log_port": self.log_port,
             "carrier_id": self.carrier_id,
             "mp_version": self.mp_version,
         }
@@ -124,7 +128,7 @@ def _parse_txt_properties(txt_parts: list) -> dict:
 
 
 def _ports_from_props(props: dict, default_port: int):
-    """Pull the repl/usbip/uart/gdb/control ports out of a parsed TXT dict.
+    """Pull the repl/usbip/uart/gdb/control/log ports out of a parsed TXT dict.
 
     Each optional port is None when the key is absent, which is meaningful
     rather than merely missing: the pod only advertises a key once that listener
@@ -135,12 +139,14 @@ def _ports_from_props(props: dict, default_port: int):
     uart_raw = props.get("uart-port")
     gdb_raw = props.get("gdb-port")
     control_raw = props.get("control-port")
+    log_raw = props.get("log-port")
     return (
         repl_port,
         int(usbip_raw) if usbip_raw else None,
         int(uart_raw) if uart_raw else None,
         int(gdb_raw) if gdb_raw else None,
         int(control_raw) if control_raw else None,
+        int(log_raw) if log_raw else None,
     )
 
 
@@ -180,7 +186,7 @@ def parse_avahi_line(line: str) -> Optional[PodInfo]:
         txt_tokens = txt_raw.split()
     props = _parse_txt_properties(txt_tokens)
     (repl_port, usbip_port, uart_port, gdb_port,
-     control_port) = _ports_from_props(props, port)
+     control_port, log_port) = _ports_from_props(props, port)
 
     addr4, addr6 = _sort_addrs([address])
     return PodInfo(
@@ -194,6 +200,7 @@ def parse_avahi_line(line: str) -> Optional[PodInfo]:
         uart_port=uart_port,
         gdb_port=gdb_port,
         control_port=control_port,
+        log_port=log_port,
         carrier_id=props.get("carrier-id", ""),
         mp_version=props.get("mp-version", ""),
     )
@@ -257,7 +264,7 @@ def parse_zeroconf_info(info) -> Optional[PodInfo]:
         for k, v in info.properties.items()
     }
     (repl_port, usbip_port, uart_port, gdb_port,
-     control_port) = _ports_from_props(
+     control_port, log_port) = _ports_from_props(
         props_raw, info.port)
     hostname = (getattr(info, "server", "") or "").rstrip(".")
     return PodInfo(
@@ -271,6 +278,7 @@ def parse_zeroconf_info(info) -> Optional[PodInfo]:
         uart_port=uart_port,
         gdb_port=gdb_port,
         control_port=control_port,
+        log_port=log_port,
         carrier_id=props_raw.get("carrier-id", ""),
         mp_version=props_raw.get("mp-version", ""),
     )

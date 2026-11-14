@@ -120,6 +120,17 @@ class TestParseAvahiLine:
         assert d["gdb_port"] == 3335
         assert d["mp_version"] == "1.29.0.preview"
 
+    def test_log_port_parsed_from_txt(self):
+        line = AVAHI_LINE.replace('"carrier-id="', '"log-port=8268" "carrier-id="')
+        pod = parse_avahi_line(line)
+        assert pod.log_port == 8268
+        assert pod.to_dict()["log_port"] == 8268
+
+    def test_log_port_absent_is_none(self):
+        pod = parse_avahi_line(AVAHI_LINE)
+        assert pod.log_port is None
+        assert pod.to_dict()["log_port"] is None
+
 
 # ── v2: hostname + IPv6 handles ────────────────────────────────────────────
 

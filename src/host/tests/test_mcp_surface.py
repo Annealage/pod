@@ -1,5 +1,5 @@
 """Locks down the MCP/CLI surface contract (docs/pod/plan/mcp-surface.md):
-exactly 28 namespaced MCP tools with one dispatch branch each, the
+exactly 29 namespaced MCP tools with one dispatch branch each, the
 multiplexed tools (dut_reg, dut_mem, dut_link, bench_device) routing on
 their read/write/action/bus arguments, and the CLI's nested `pod dut <verb>`
 / `pod bench <verb>` tree, with nothing outside that contract reachable on
@@ -8,6 +8,8 @@ either surface."""
 import inspect
 import re
 import sys
+import threading
+import time
 from functools import lru_cache
 
 import pytest
@@ -25,9 +27,11 @@ def _no_leaked_sessions():
     otherwise leave it visible to the next test in the file."""
     m._SESSIONS.clear()
     m._OWNED_PERIPHERALS.clear()
+    m._MEM_JOBS.clear()
     yield
     m._SESSIONS.clear()
     m._OWNED_PERIPHERALS.clear()
+    m._MEM_JOBS.clear()
 
 
 # ── shared extraction from mcp_server.py's build_server() ──────────────────
@@ -65,6 +69,7 @@ def _dispatch_branch_names():
 
 EXPECTED_TOOLS = {
     "pod_discover", "pod_register", "pod_info", "pod_exec", "pod_mount", "pod_open",
+    "pod_log",
     "dut_open", "session_send", "session_read", "session_close",
     "dut_exec", "dut_identify", "dut_halt", "dut_resume", "dut_reg", "dut_mem",
     "dut_gdb", "dut_flash", "dut_erase", "dut_flm", "dut_reset", "dut_link",
@@ -87,15 +92,15 @@ REMOVED_TOOLS = {
 
 
 class TestMcpToolListExact:
-    """The tool list is exactly the 28 named tools, no more and no fewer."""
+    """The tool list is exactly the 29 named tools, no more and no fewer."""
 
     def test_tool_list_has_no_duplicates(self):
         names = _tool_list_names()
         assert len(names) == len(set(names))
 
-    def test_tool_list_is_exactly_the_28_named_tools(self):
+    def test_tool_list_is_exactly_the_29_named_tools(self):
         assert set(_tool_list_names()) == EXPECTED_TOOLS
-        assert len(_tool_list_names()) == 28
+        assert len(_tool_list_names()) == 29
 
 
 class TestMcpDispatchParity:
@@ -182,6 +187,91 @@ class TestMcpDutMemRouting:
         fake_pod.read_dut.assert_called_once_with(0x20000000, 4096, out)
         fake_pod.read_mem.assert_not_called()
         assert result == out
+
+    def _wait_job(self, job_id, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = m.handle_dut_mem("lab", job=job_id)
+            if status["status"] != "running":
+                return status
+            time.sleep(0.01)
+        raise AssertionError("job did not finish")
+
+    def test_out_path_at_the_threshold_stays_synchronous(self, monkeypatch, tmp_path):
+        fake_pod = MagicMock()
+        out = str(tmp_path / "out.bin")
+        fake_pod.read_dut.return_value = out
+        self._patch(monkeypatch, fake_pod)
+        result = m.handle_dut_mem("lab", 0x20000000, length=m.MEM_SYNC_MAX,
+                                  out_path=out)
+        assert result == out
+
+    def test_large_out_path_read_returns_a_job_and_completes(self, monkeypatch, tmp_path):
+        out = str(tmp_path / "big.bin")
+        length = m.MEM_SYNC_MAX + 1
+        release = threading.Event()
+        fake_pod = MagicMock()
+
+        def _read_dut(addr, n, path):
+            with open(path, "wb") as f:
+                f.write(b"\0" * 10)
+                f.flush()
+                release.wait(5)
+                f.write(b"\0" * (n - 10))
+            return path
+
+        fake_pod.read_dut.side_effect = _read_dut
+        self._patch(monkeypatch, fake_pod)
+        started = m.handle_dut_mem("lab", 0x08000000, length=length, out_path=out)
+        assert started["status"] == "running"
+        assert started["length"] == length
+        job_id = started["job"]
+        # a second read for the same label is refused while the first runs
+        with pytest.raises(RuntimeError, match=job_id):
+            m.handle_dut_mem("lab", 0x08000000, length=length, out_path=out)
+        # progress is visible while running
+        for _ in range(500):
+            if m.handle_dut_mem("lab", job=job_id)["bytes_written"] == 10:
+                break
+            time.sleep(0.01)
+        assert m.handle_dut_mem("lab", job=job_id)["status"] == "running"
+        release.set()
+        done = self._wait_job(job_id)
+        assert done["status"] == "done"
+        assert done["bytes_written"] == length
+        fake_pod.read_dut.assert_called_once_with(0x08000000, length, out)
+
+    def test_large_read_failure_is_reported_by_the_poll(self, monkeypatch, tmp_path):
+        fake_pod = MagicMock()
+        fake_pod.read_dut.side_effect = RuntimeError("pod busy")
+        self._patch(monkeypatch, fake_pod)
+        started = m.handle_dut_mem("lab", 0, length=m.MEM_SYNC_MAX + 1,
+                                   out_path=str(tmp_path / "x.bin"))
+        status = self._wait_job(started["job"])
+        assert status["status"] == "failed"
+        assert "pod busy" in status["error"]
+
+    def test_short_read_is_reported_as_failed(self, monkeypatch, tmp_path):
+        out = str(tmp_path / "short.bin")
+        fake_pod = MagicMock()
+
+        def _read_dut(addr, n, path):
+            with open(path, "wb") as f:
+                f.write(b"\0" * 4)
+            return path
+
+        fake_pod.read_dut.side_effect = _read_dut
+        self._patch(monkeypatch, fake_pod)
+        started = m.handle_dut_mem("lab", 0, length=m.MEM_SYNC_MAX + 1, out_path=out)
+        status = self._wait_job(started["job"])
+        assert status["status"] == "failed"
+        assert "short read" in status["error"]
+
+    def test_unknown_job_and_mixed_poll_arguments_are_refused(self):
+        with pytest.raises(KeyError):
+            m.handle_dut_mem("lab", job="nope")
+        with pytest.raises(ValueError, match="job"):
+            m.handle_dut_mem("lab", addr=0, job="nope")
 
     def test_read_without_length_raises(self, monkeypatch):
         fake_pod = MagicMock()
@@ -461,8 +551,8 @@ class TestCliSubcommandSetIsExact:
             capsys, monkeypatch, ["pod", "__nope__"])
         assert choices == {
             "discover", "list", "register", "unregister", "info", "exec",
-            "mount", "cp", "pins", "flm", "install-udev", "open", "open-raw",
-            "dut", "bench", "local", "route", "pack",
+            "mount", "cp", "pins", "log", "flm", "install-udev", "open",
+            "open-raw", "dut", "bench", "local", "route", "pack",
         }
         # Verbs that address the DUT or the bench instruments are reachable only
         # under their group, never at the top level. `open` is absent from this
@@ -628,7 +718,7 @@ class TestDutOpenRecover:
 
 
 class TestHandlerNamesMirrorTools:
-    """Every public handle_* function is one of the 28 tools and every tool has
+    """Every public handle_* function is one of the 29 tools and every tool has
     one, so the importable Python API and the MCP surface name the same set of
     operations. Helpers that are not tools are private."""
 

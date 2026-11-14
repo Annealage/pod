@@ -4,9 +4,9 @@ Exposes pod control as MCP tools so an agent can drive the hardware
 iteration loop: discover -> dut_flash -> dut_reset -> observe (dut_exec,
 dut_open) -> repeat.
 
-28 tools across three namespaces:
+29 tools across three namespaces:
   pod_    the pod as a managed device: pod_discover, pod_register, pod_info,
-          pod_exec, pod_mount, pod_open
+          pod_exec, pod_mount, pod_open, pod_log
   dut_    the device under test, reached by any route: dut_open,
           session_send, session_read, session_close, dut_exec (its REPL);
           dut_identify, dut_halt, dut_resume, dut_reg, dut_mem, dut_gdb (its
@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pod.discovery import discover_pods as _discover_pods
 from pod.registry import (get_pod, update_pod, reconcile_dut,
                           dut_protect_ranges)
@@ -175,6 +176,31 @@ def handle_pod_mount(label: str, directory: str) -> str:
     pod = Pod.from_entry(entry)
     pod.mount(directory)
     return f"Mounted {directory} on {label}."
+
+
+# Longest a pod_log call reads for; the MCP client abandons a call after its
+# request timeout (30 s by default).
+_POD_LOG_MAX_SECONDS = 30.0
+
+
+def handle_pod_log(label: str, seconds: float = 2.0,
+                   max_lines: int = 200) -> dict:
+    """Read the pod's debug log for `seconds` (at most 30).
+
+    Replays the pod's ring, then streams live lines. Returns {lines, dropped,
+    boot, error, log_file}: the last `max_lines` lines, the events the pod
+    reports as dropped, the pod's boot id, and why no log arrived (None when
+    one did). Never raises for an unreachable listener; that is `error`.
+    """
+    seconds = min(max(float(seconds), 0.0), _POD_LOG_MAX_SECONDS)
+    pod = _pod_for(label)
+    with pod.log_capture(label=label, max_lines=max(int(max_lines), 1)) as cap:
+        deadline = time.monotonic() + seconds
+        while not cap.finished and time.monotonic() < deadline:
+            time.sleep(0.05)
+    return {"lines": cap.tail(max_lines), "dropped": cap.dropped,
+            "boot": cap.boot, "error": cap.error,
+            "log_file": str(cap.path) if cap.path else None}
 
 
 # ── dut: the device under test, over its own CDC REPL ─────────────────────
@@ -702,23 +728,100 @@ def _write_mem(label: str, addr: int, data_hex: str) -> dict:
         addr, data_hex, protect=dut_protect_ranges(entry))
 
 
+# Reads to a host file at or below this size run inside the tool call; larger
+# ones run as a background job. The streamed read is paced by on-pod SWD
+# MEM-AP reads at roughly 20 KiB/s (8 MiB takes about 7 min), and the MCP
+# client abandons a tool call after its request timeout (30 s by default), so
+# 256 KiB (about 13 s) is the most that fits with margin for exec start-up.
+MEM_SYNC_MAX = 256 * 1024
+
+# job id -> {label, out_path, length, addr, thread, started, error}
+_MEM_JOBS: dict = {}
+_MEM_JOBS_LOCK = threading.Lock()
+
+
 def _read_mem_to_file(label: str, addr: int, length: int, out_path: str) -> str:
     """Read DUT memory to a host file via the pod (streamed, no pod FS)."""
     pod = _debug_for(label)
     return pod.read_dut(addr, length, out_path)
 
 
-def handle_dut_mem(label: str, addr: int, length: int = None,
-                   data: str = None, out_path: str = None):
+def _mem_job_status(job_id: str) -> dict:
+    """Progress of a background read: bytes written so far or the final state."""
+    job = _MEM_JOBS.get(job_id)
+    if job is None:
+        raise KeyError("dut_mem: unknown job %r" % job_id)
+    try:
+        written = os.path.getsize(job["out_path"])
+    except OSError:
+        written = 0
+    status = {"job": job_id, "out_path": job["out_path"],
+              "length": job["length"], "bytes_written": written,
+              "elapsed_s": round(time.monotonic() - job["started"], 1)}
+    if job["thread"].is_alive():
+        status["status"] = "running"
+    elif job["error"] is not None:
+        status["status"] = "failed"
+        status["error"] = job["error"]
+    elif written != job["length"]:
+        status["status"] = "failed"
+        status["error"] = ("short read: %d of %d bytes written"
+                           % (written, job["length"]))
+    else:
+        status["status"] = "done"
+    return status
+
+
+def _start_mem_job(label: str, addr: int, length: int, out_path: str) -> dict:
+    """Run a large read-to-file in a background thread and return its job id.
+
+    One running job per label: the pod has a single REPL slot, so a second
+    concurrent read would only be refused as busy.
+    """
+    with _MEM_JOBS_LOCK:
+        for jid, job in _MEM_JOBS.items():
+            if job["label"] == label and job["thread"].is_alive():
+                raise RuntimeError(
+                    "dut_mem: job %s is already reading from '%s'; poll it "
+                    "with dut_mem(label, job=%r) until it is done"
+                    % (jid, label, jid))
+        job_id = uuid.uuid4().hex[:8]
+        job = {"label": label, "out_path": out_path, "length": length,
+               "addr": addr, "started": time.monotonic(), "error": None}
+
+        def _run():
+            try:
+                _read_mem_to_file(label, addr, length, out_path)
+            except Exception as exc:  # noqa: BLE001 - surfaced by the poll
+                job["error"] = str(exc) or repr(exc)
+
+        job["thread"] = threading.Thread(target=_run, daemon=True)
+        _MEM_JOBS[job_id] = job
+        job["thread"].start()
+    return _mem_job_status(job_id)
+
+
+def handle_dut_mem(label: str, addr: int = None, length: int = None,
+                   data: str = None, out_path: str = None, job: str = None):
     """Read or write DUT memory over SWD.
 
     `data` given writes it (a hex string, refused inside the declared flash
     and code region); otherwise reads `length` bytes, inline as hex
     (<= 4096 bytes) by default or streamed to a host file at `out_path` when
-    given (unbounded, unlike the inline cap). `data` and `out_path` are
-    mutually exclusive - one names a write payload, the other a read
-    destination.
+    given. `data` and `out_path` are mutually exclusive - one names a write
+    payload, the other a read destination.
+
+    A read to `out_path` longer than MEM_SYNC_MAX returns at once with a job
+    id and status "running"; `job` given polls that job (bytes_written,
+    status running/done/failed) and takes no other argument.
     """
+    if job is not None:
+        if (addr, length, data, out_path) != (None, None, None, None):
+            raise ValueError(
+                "dut_mem: job (poll) takes no addr/length/data/out_path")
+        return _mem_job_status(job)
+    if addr is None:
+        raise ValueError("dut_mem: addr is required")
     if data is not None and out_path is not None:
         raise ValueError(
             "dut_mem: data (write) and out_path (read destination) are "
@@ -728,6 +831,8 @@ def handle_dut_mem(label: str, addr: int, length: int = None,
     if length is None:
         raise ValueError("length is required for a DUT memory read")
     if out_path:
+        if length > MEM_SYNC_MAX:
+            return _start_mem_job(label, addr, length, out_path)
         return _read_mem_to_file(label, addr, length, out_path)
     return _read_mem_inline(label, addr, length)
 
@@ -788,7 +893,7 @@ def handle_dut_gdb(label: str, listen_port: int = 0) -> dict:
 def handle_dut_flash(label: str, image: str, target: str = None,
                      addr: int = 0, keep_attached: bool = False,
                      mass_erase: bool = False,
-                     force: bool = False) -> dict:
+                     force: bool = False, capture_log: bool = True) -> dict:
     """Flash a firmware image to the DUT via the pod (streamed, no pod FS).
 
     Accepts a flat binary or an ELF file (detected by magic, not extension).
@@ -803,17 +908,22 @@ def handle_dut_flash(label: str, image: str, target: str = None,
     the pod); keep_attached=True overrides. Refuses when another caller holds
     that session, naming them, unless force=True bumps it - the result then
     carries stole_from.
+
+    The pod's debug log is captured to a file during the flash (capture_log);
+    the result carries log_file, and a failed flash also log_tail.
     """
     backend = _debug_for(label)
+    backend.log_label = label
     return dict(backend.flash_dut(image, target=target, addr=addr,
                                   keep_attached=keep_attached,
-                                  mass_erase=mass_erase, force=force),
+                                  mass_erase=mass_erase, force=force,
+                                  capture_log=capture_log),
                 backend=backend.backend_name)
 
 
 def handle_dut_erase(label: str, clkdiv: int = DEFAULT_SWD_CLKDIV,
                      keep_attached: bool = False,
-                     force: bool = False) -> dict:
+                     force: bool = False, capture_log: bool = True) -> dict:
     """Erase the entire DUT flash via the on-pod debug stack.
 
     Resolves the target's CMSIS-pack algorithm and installs it on the pod
@@ -822,11 +932,15 @@ def handle_dut_erase(label: str, clkdiv: int = DEFAULT_SWD_CLKDIV,
     Erasing halts the core to run, same as reset/flash, so it detaches a live
     USB/IP session first (keep_attached=True overrides) and refuses when
     another caller holds it, naming them, unless force=True bumps it.
-    Returns {ok, ms, err[, stole_from]}.
+    The pod's debug log is captured to a file during the erase (capture_log);
+    the result carries log_file, and a failed erase also log_tail.
+    Returns {ok, ms, err[, stole_from, log_file, log_tail]}.
     """
     backend = _debug_for(label)
+    backend.log_label = label
     return dict(backend.erase_dut(clkdiv=clkdiv, keep_attached=keep_attached,
-                                  force=force), backend=backend.backend_name)
+                                  force=force, capture_log=capture_log),
+                backend=backend.backend_name)
 
 
 def handle_dut_flm(label: str, device: str = None, pack: str = None,
@@ -1324,6 +1438,40 @@ def build_server():
                 },
             ),
             Tool(
+                name="pod_log",
+                description=(
+                    "Read the pod's debug log: a RAM ring of timestamped event "
+                    "lines the pod keeps across reader disconnects (not across "
+                    "its own reset) and serves on a separate TCP listener, so "
+                    "it works while the REPL is held or wedged. Replays the "
+                    "ring, then streams live lines for `seconds`. One reader "
+                    "at a time; a busy listener is reported in `error`. "
+                    "Returns {lines, dropped, boot, error, log_file}: the last "
+                    "`max_lines` lines (event lines are `<seq> <ms> <tag> "
+                    "k=v ...`, `#` lines are meta), the count of events the "
+                    "pod reports as dropped, the pod's boot id (it changes "
+                    "when the pod resets), and why no log arrived, if so."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "label": {"type": "string", "description": "Pod label."},
+                        "seconds": {
+                            "type": "number",
+                            "description": "Seconds to read (default: 2, at most 30).",
+                            "default": 2.0,
+                        },
+                        "max_lines": {
+                            "type": "integer",
+                            "description": "Most recent lines to return (default: 200).",
+                            "default": 200,
+                        },
+                    },
+                    "required": ["label"],
+                },
+            ),
+            Tool(
                 name="dut_open",
                 description=(
                     "Open a persistent streaming REPL session on the DUT's own "
@@ -1643,7 +1791,16 @@ def build_server():
                     "(addr < 0x20000000) are REFUSED - flash needs erase, use "
                     "dut_flash). Without `data`, reads `length` bytes: inline "
                     "as hex (<= 4096 bytes) by default, or streamed to a host "
-                    "file at `out_path` when given (unbounded). A live MEM-AP "
+                    "file at `out_path` when given. SWD reads run at about "
+                    "20 KiB/s (8 MiB takes ~7 min), and the MCP client drops "
+                    "a tool call after its request timeout (30 s by default), "
+                    "so an `out_path` read longer than 262144 bytes (256 KiB) "
+                    "does not block: it returns {job, status: 'running', "
+                    "bytes_written, ...} at once and keeps reading in the "
+                    "background. Poll it with dut_mem(label, job=<id>) until "
+                    "status is 'done' or 'failed' (bytes_written shows "
+                    "progress); one such read per label at a time. A live "
+                    "MEM-AP "
                     "access - works whether the core runs or is halted (a "
                     "read of a location the running core is changing may be "
                     "non-coherent; dut_halt first for a coherent snapshot). "
@@ -1653,12 +1810,13 @@ def build_server():
                     "additionalProperties": False,
                     "properties": {
                         "label": {"type": "string", "description": "Pod label."},
-                        "addr": {"type": "integer", "description": "Source/destination address."},
+                        "addr": {"type": "integer", "description": "Source/destination address (not used with job)."},
                         "length": {
                             "type": "integer",
                             "description": "Bytes to read (required for a "
                                            "read; <= 4096 unless out_path is "
-                                           "given).",
+                                           "given; > 262144 with out_path "
+                                           "starts a background job).",
                         },
                         "data": {
                             "type": "string",
@@ -1669,10 +1827,18 @@ def build_server():
                             "type": "string",
                             "description": "Stream a read to this host file "
                                            "instead of returning it inline "
-                                           "(no size cap).",
+                                           "(no size cap; > 256 KiB runs as "
+                                           "a background job).",
+                        },
+                        "job": {
+                            "type": "string",
+                            "description": "Job id returned by a large "
+                                           "out_path read; given = poll that "
+                                           "job's status (pass no other "
+                                           "argument but label).",
                         },
                     },
-                    "required": ["label", "addr"],
+                    "required": ["label"],
                 },
             ),
             Tool(
@@ -1709,7 +1875,10 @@ def build_server():
                     "installed on the pod first if it has none. Refuses "
                     "when another caller holds the USB/IP session it would "
                     "detach, naming them, unless force=true bumps it (the "
-                    "result then carries stole_from)."
+                    "result then carries stole_from). The pod's debug log is "
+                    "captured to a file during the flash and returned as "
+                    "log_file; a failed flash also carries the last log lines "
+                    "as log_tail."
                 ),
                 inputSchema={
                     "type": "object",
@@ -1744,6 +1913,11 @@ def build_server():
                             "description": "Bump another caller's USB/IP session instead of refusing. Does not force the pod's own single-import refusal if the pod itself still refuses.",
                             "default": False,
                         },
+                        "capture_log": {
+                            "type": "boolean",
+                            "description": "Capture the pod's debug log to a file during the flash (default true).",
+                            "default": True,
+                        },
                     },
                     "required": ["label", "image"],
                 },
@@ -1758,7 +1932,9 @@ def build_server():
                     "same DUT-freeze reset and flash detach a live USB/IP "
                     "session for; refuses when another caller holds it, "
                     "naming them, unless force=true bumps it. Returns "
-                    "{ok, ms, err[, stole_from]}."
+                    "{ok, ms, err[, stole_from, log_file, log_tail]}; the pod's "
+                    "debug log is captured to log_file during the erase, and "
+                    "a failed erase carries its last lines as log_tail."
                 ),
                 inputSchema={
                     "type": "object",
@@ -1774,6 +1950,11 @@ def build_server():
                             "type": "boolean",
                             "description": "Bump another caller's USB/IP session instead of refusing.",
                             "default": False,
+                        },
+                        "capture_log": {
+                            "type": "boolean",
+                            "description": "Capture the pod's debug log to a file during the erase (default true).",
+                            "default": True,
                         },
                     },
                     "required": ["label"],
@@ -2143,6 +2324,11 @@ def build_server():
                     arguments.get("soft_reset", False),
                     arguments.get("unsafe_links", False),
                     arguments.get("reconnect", True))
+            elif name == "pod_log":
+                result = await asyncio.to_thread(
+                    handle_pod_log, arguments["label"],
+                    arguments.get("seconds", 2.0),
+                    arguments.get("max_lines", 200))
             elif name == "dut_open":
                 result = await asyncio.to_thread(
                     handle_dut_open, arguments["label"], arguments.get("device"),
@@ -2185,9 +2371,9 @@ def build_server():
                     arguments.get("value"))
             elif name == "dut_mem":
                 result = await asyncio.to_thread(
-                    handle_dut_mem, arguments["label"], arguments["addr"],
+                    handle_dut_mem, arguments["label"], arguments.get("addr"),
                     arguments.get("length"), arguments.get("data"),
-                    arguments.get("out_path"))
+                    arguments.get("out_path"), arguments.get("job"))
             elif name == "dut_gdb":
                 result = await asyncio.to_thread(
                     handle_dut_gdb, arguments["label"],
@@ -2198,13 +2384,15 @@ def build_server():
                     arguments.get("target"), arguments.get("addr", 0),
                     arguments.get("keep_attached", False),
                     arguments.get("mass_erase", False),
-                    arguments.get("force", False))
+                    arguments.get("force", False),
+                    capture_log=arguments.get("capture_log", True))
             elif name == "dut_erase":
                 result = await asyncio.to_thread(
                     handle_dut_erase, arguments["label"],
                     arguments.get("clkdiv", DEFAULT_SWD_CLKDIV),
                     arguments.get("keep_attached", False),
-                    arguments.get("force", False))
+                    arguments.get("force", False),
+                    capture_log=arguments.get("capture_log", True))
             elif name == "dut_reset":
                 result = await asyncio.to_thread(
                     handle_dut_reset, arguments["label"],

@@ -1229,6 +1229,21 @@ class TestFlashChunking:
         assert r["ok"] is False
         assert "0x00010000" in r["err"]          # the failing sub-flash address
 
+    def test_failure_reports_partial_flash_damage(self):
+        # A failed first sub-flash that already erased sectors must not report
+        # zero change: bytes is the programmed count, erased names the range.
+        p = self._chunk_pod()
+        p._stream_region = lambda cmd, payload, size, port: {
+            "ok": False, "err": "TransferError", "erase_start": 0x6000c000,
+            "erase_len": 0x10000, "erase_complete": True, "programmed": 0x4000,
+            "state": {"halted": True, "swd": "ok"}}
+        r = p._flash_region_chunked(0x6000c000, b"\x00" * 0x10000, 3333, True)
+        assert r["ok"] is False
+        assert r["bytes"] == 0x4000
+        assert r["erased"] == [[0x6000c000, 0x6001c000]]
+        assert "erased 0x6000c000..0x6001c000, programmed 16384 bytes" in r["err"]
+        assert "left halted" in r["err"]
+
     def test_verify_runs_once_over_whole_region(self):
         p = self._chunk_pod()
         vcalls = []
@@ -1801,6 +1816,14 @@ class TestBusyIsNotAFault:
         from pod.client import _classify_exec_failure as c
         reason = c("annealage-pod: BUSY - REPL in use by another client", "")
         assert "busy" in reason.lower()
+
+    def test_both_swd_busy_messages_are_recognised(self):
+        from pod.client import _classify_exec_failure as c
+        live = "Exception: annealage-pod: SWD BUSY - held by agent-a 2s ago"
+        sticky = ("Exception: annealage-pod: SWD BUSY - used by agent-a 3s ago, "
+                  "lease released; retry after the sticky window (5s)")
+        for line in (live, sticky):
+            assert c(line, "") == "pod SWD busy (held by another caller)"
 
     def test_a_dropped_connection_reads_as_contention_not_a_fault(self):
         """The pod closes the socket on a second REPL client, which is what an

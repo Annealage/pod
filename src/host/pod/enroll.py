@@ -69,6 +69,7 @@ def entry_from_podinfo(info):
         # No default: absent means the pod's firmware has no holder listener,
         # and a default would send the gate at a port that is not there.
         "control_port": info.control_port,
+        "log_port": getattr(info, "log_port", None),
         "carrier_id": info.carrier_id or "",
         "mp_version": info.mp_version or "",
         "last_seen": _now(),

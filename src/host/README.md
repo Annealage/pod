@@ -52,6 +52,9 @@ pod mount <label> <dir>               mount a host directory on the pod
 pod exec <label> "<code>"             run MicroPython on the pod, print stdout
 pod cp <label> <src> <dst>            copy a file (':path' = pod side)
 pod pins <label> [--cached]           show the pod's own DUT-facing pin assignments
+pod log <label> [--seconds N] [--follow] [--out FILE] [--tail N]
+                                      print the pod's debug log: its RAM ring backlog, then exit once
+                                      idle for 1 s; --follow streams live until Ctrl-C
 pod flm <label> [--algorithm NAME] [--force]  report or install the DUT's CMSIS flash algorithm
 pod install-udev [--vid f055] [--print]  host setup: make ModemManager ignore forwarded DUTs (needs sudo)
 pod open <label> [--log FILE] [--mount DIR] [--exec CODE] [--cp SRC DST] [--soft-reset] [--no-reconnect]
@@ -74,8 +77,8 @@ pod dut open <label> [device] [--recover] [--log FILE] [--mount DIR] [--exec COD
                                       Ctrl-B) before connecting. Setup chained with --exec/--cp/
                                       --soft-reset runs on the DUT, not the pod
 pod dut exec <label> "<code>"         run MicroPython on the DUT once
-pod dut flash <label> <image> [--addr 0xADDR] [--target T]
-pod dut erase <label>                              erase the entire DUT flash
+pod dut flash <label> <image> [--addr 0xADDR] [--target T] [--no-log]
+pod dut erase <label> [--no-log]                   erase the entire DUT flash
 pod dut reset <label> [--mode sysreset|halt]
 pod dut halt <label>                  halt the DUT core over SWD (hold; no auto-resume)
 pod dut resume <label>                resume the DUT core over SWD
@@ -83,8 +86,9 @@ pod dut reg <label> <reg> [value]     read a core register over SWD, or write it
                                       (core halted; reg 0..18 or pc/sp/lr/..)
 pod dut mem <label> <addr> [len] [--data HEX] [--out PATH]
                                       read DUT memory over SWD as hex (<= 4096 bytes inline, or
-                                      unbounded to --out), or write it with --data (RAM/peripherals;
-                                      flash refused)
+                                      unbounded to --out; blocks until done, about 7 min for
+                                      8 MiB), or write it with --data (RAM/peripherals; flash
+                                      refused)
 pod dut gdb <label> [--listen-port N] [--gdb-port 3335] [--no-reset-halt] [--resume-window-ms 200]
                                       (GDB path supports DWT data watchpoints: Z2/Z3/Z4 = write/read/access, plus FPB breakpoints)
 pod dut link <label> [status|up|down|reprobe] [--no-ensure] [--port N]
@@ -129,6 +133,8 @@ pod exec lab1 "import machine; print(machine.freq())"
 
 `flash` streams the image straight into pod RAM and programs the DUT over SWD;
 nothing is written to the pod filesystem. `--addr` accepts decimal or `0x` hex.
+
+While `flash` and `erase` run, the pod's debug log is captured to a file under `$ANNEALAGE_POD_LOG_DIR` (default `~/.cache/annealage-pod/logs`) and returned as `log_file`; a failed result also carries `log_tail`, the last 40 log lines. `--no-log` skips the capture. `pod log <label>` reads the log directly (see `../../docs/pod/debug-stack.md`, "Debug log (host side)").
 
 ## Local benches (no pod)
 
@@ -190,7 +196,8 @@ p.cp("main.py", ":main.py")                    # ':' prefix = pod side
 p.mount("/host/dir")                           # blocks until disconnected
 
 # DUT operations (need annealage_pod.debug resident on the pod):
-p.flash_dut("firmware.bin", addr=0x0)          # -> {'ok': True, 'bytes': N, ...}
+p.flash_dut("firmware.bin", addr=0x0)          # -> {'ok': True, 'bytes': N, 'log_file': ...}; capture_log=False opts out
+p.log_capture()                                # PodLogCapture on the pod's debug-log port; use as a context manager
 p.reset_dut(mode="sysreset")                   # 'sysreset' (run) or 'halt'
 p.read_dut(0x0, 4096, "dump.bin")              # explicit target read -> host file
 p.gdb_endpoint(listen_port=0)                  # local GDB RSP server; blocks until detach
@@ -229,7 +236,7 @@ filesystem, and the prior DUT contents are only read by the explicit
 The `pod-mcp` console script starts an MCP stdio server over the same library, so
 an agent drives the hardware loop with the same verbs:
 
-28 tools in the same three groups as the CLI.
+29 tools in the same three groups as the CLI.
 
 | Tool | Action |
 |---|---|
@@ -239,6 +246,7 @@ an agent drives the hardware loop with the same verbs:
 | `pod_exec` | run MicroPython on the pod's own interpreter |
 | `pod_mount` | mount a host directory on a pod (one-shot; unmounts on return) |
 | `pod_open` | persistent session on the pod's socket REPL; returns the session id the `session_*` verbs take |
+| `pod_log` | read the pod's debug log for `seconds` (default 2, at most 30): the ring backlog then live lines. Returns `{lines, dropped, boot, error, log_file}`; `error` says why no log arrived (no listener, unreachable, busy) |
 | `dut_open` | persistent, auto-reconnecting session on the DUT's CDC tty, returning its session id. With no `device` it brings the USB/IP link up and uses that tty. `recover` un-sticks a raw-latched DUT first; `mount`/`exec`/`cp`/`soft_reset` chain setup on the DUT |
 | `session_send` | write to a session's stdin (by session id) and read back its output, or send Ctrl-C / Ctrl-B / Ctrl-D via `control` |
 | `session_read` | tail that session's buffered stdout by cursor |
@@ -247,10 +255,10 @@ an agent drives the hardware loop with the same verbs:
 | `dut_identify` | show, set, or verify the wired DUT (declared vs live IDs) |
 | `dut_halt` / `dut_resume` | halt/resume the DUT core over SWD (no auto-resume; halt freezes the DUT) |
 | `dut_reg` | read a core register over SWD, or write it when `value` is given (core must be halted) |
-| `dut_mem` | read DUT memory over SWD inline as hex or streamed to `out_path`, or write it when `data` is given (live MEM-AP; flash refused) |
+| `dut_mem` | read DUT memory over SWD inline as hex or streamed to `out_path`, or write it when `data` is given (live MEM-AP; flash refused). An `out_path` read above 256 KiB (262144 bytes) runs as a background job: the call returns `{job, status: "running", bytes_written, ...}` and `dut_mem(label, job=<id>)` polls it (`running` / `done` / `failed`). SWD reads run at about 20 KiB/s, and the MCP client abandons a call after its request timeout (30 s by default), so larger reads cannot block the call |
 | `dut_gdb` | start a local GDB RSP server to the DUT and return its endpoint (supports DWT data watchpoints via gdb Z2/Z3/Z4 = write/read/access, plus FPB hardware breakpoints) |
-| `dut_flash` | flash a DUT image (streamed into pod RAM, no pod FS); refuses another caller's live USB/IP session unless `force` |
-| `dut_erase` | erase the entire DUT flash; refuses another caller's live USB/IP session unless `force` |
+| `dut_flash` | flash a DUT image (streamed into pod RAM, no pod FS); refuses another caller's live USB/IP session unless `force`. Captures the pod's debug log to `log_file` (a failed flash adds `log_tail`); `capture_log=false` opts out |
+| `dut_erase` | erase the entire DUT flash; refuses another caller's live USB/IP session unless `force`. Same `log_file` / `log_tail` / `capture_log` as `dut_flash` |
 | `dut_flm` | report the DUT's installed CMSIS flash algorithm, or resolve and install one (`device`/`pack`/`download`+`vendor`+`pack_name`/`force`) - the only way to fetch a pack from the vendor index; `dut_flash`/`dut_erase` only resolve from the local cache |
 | `dut_reset` | reset the DUT (`sysreset` / `halt`); refuses another caller's live USB/IP session unless `force` |
 | `dut_link` | `status` (pure read) lists exports and attached vhci ports; `up` attaches and returns the DUT tty; `down` detaches (this host's own ports only); `reprobe` re-seeds a stale export, refusing another host's live import unless `force` |
