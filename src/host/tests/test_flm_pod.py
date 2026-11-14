@@ -33,6 +33,8 @@ _swd_dap.S_HALT = 1 << 17
 _swd_dap.S_RESET_ST = 1 << 25
 if not hasattr(_swd_dap, "TransferError"):
     _swd_dap.TransferError = type("TransferError", (Exception,), {})
+_swd_dap.SWDError = type("SWDError", (Exception,), {})
+_swd_dap.LinkError = (_swd_dap.TransferError, _swd_dap.SWDError)
 
 import annealage_pod.debug.flm as flm          # noqa: E402
 
@@ -328,8 +330,9 @@ class _DropAP(_FakeAP):
         self.timeout = timeout_ms
 
 
-def _dropping(up_after):
+def _dropping(exc_cls=None):
     """fn that raises ack=7 until reconnect() was called."""
+    exc_cls = exc_cls or _swd_dap.TransferError
     cm = _DropCM()
     ap = _DropAP()
     f = flm.FLMFlasher(ap, cm, _UNIFORM)
@@ -339,7 +342,7 @@ def _dropping(up_after):
     def fn():
         calls.append(1)
         if ap.timeout is None:
-            raise _swd_dap.TransferError("write_ap 0x0: ack=7")
+            raise exc_cls("write_ap 0x0: ack=7")
         return "done"
     return f, ap, cm, fn, calls
 
@@ -360,3 +363,10 @@ def test_resilient_does_not_touch_a_healthy_port():
     ap.timeout = 0                      # already "up"
     assert f._resilient(fn) == "done"
     assert cm.reset_halted == 0 and f._loaded is True and len(calls) == 1
+
+
+def test_resilient_also_recovers_from_a_pio_block_transfer_error():
+    # read_block32 raises SWDError (RDBUFF ack=2), not TransferError.
+    f, ap, cm, fn, calls = _dropping(_swd_dap.SWDError)
+    assert f._resilient(fn) == "done"
+    assert cm.reset_halted == 1

@@ -139,6 +139,11 @@ class TransferError(Exception):
         diaglog.log("swd_err", msg=repr(msg))
 
 
+# Both layers raise on a dead or busy port: SWDError from the PIO engine (block
+# transfers), TransferError from the DP/AP wrappers. Recovery code catches both.
+LinkError = (TransferError, swd_pio.SWDError)
+
+
 def _ackname(ack):
     return {SWD_OK: "OK", SWD_WAIT: "WAIT", SWD_FAULT: "FAULT"}.get(ack, "ack=%d" % ack)
 
@@ -257,7 +262,7 @@ class MEMAP:
                 self._csw = None
                 self.read32(DHCSR)
                 return
-            except TransferError:
+            except LinkError:
                 if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
                     raise
                 time.sleep_ms(2)

@@ -40,7 +40,7 @@ import time
 
 from .. import diaglog
 from .swd_dap import (S_HALT, S_RESET_ST, DHCSR, DBGKEY, C_DEBUGEN, C_HALT,
-                      C_MASKINTS, TransferError)
+                      C_MASKINTS, LinkError)
 
 _RELINK_MS = 30000     # how long to wait for a debug port that dropped
 
@@ -210,7 +210,7 @@ class FLMFlasher:
         # core, marks the algorithm blob for re-upload and runs fn once more.
         try:
             return fn()
-        except TransferError as e:
+        except LinkError as e:
             diaglog.log("relink", err=str(e).replace(" ", "_"))
         self.ap.reconnect(timeout_ms=_RELINK_MS)
         self.cm.reset_and_halt()
