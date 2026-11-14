@@ -377,6 +377,7 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
         err = repr(e)
         raise
     except Exception as e:  # noqa: BLE001 - re-raised below
+        diaglog.exc("flash_file_exc", e)
         err = repr(e)
         raise
     finally:
@@ -454,6 +455,7 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
             if err == _INTERRUPTED:
                 err = None
         except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+            diaglog.exc("flash_stream_exc", e)
             err = repr(e)
         finally:
             if cl is not None:
@@ -498,6 +500,7 @@ def erase_all(clkdiv=swd_pio.DEFAULT_CLKDIV):
             fl.erase_all()
             err = None
         except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+            diaglog.exc("erase_all_exc", e)
             err = repr(e)
     finally:
         err, state = _flm_finish(cm, err, touched)

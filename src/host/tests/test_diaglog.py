@@ -130,3 +130,15 @@ def test_reader_reset_is_detected_while_idle():
     assert diaglog._reader_gone() is True
     diaglog._cli = Quiet()
     assert diaglog._reader_gone() is False
+
+
+def test_exc_logs_the_raising_call_site():
+    def where_it_fails():
+        raise ValueError("boom")
+    try:
+        where_it_fails()
+    except ValueError as e:
+        diaglog.exc("x_exc", e)
+    lines = diaglog.tail(20)
+    assert any("x_exc" in ln and "ValueError" in ln for ln in lines)
+    assert any(" tb " in ln and "where_it_fails" in ln for ln in lines)

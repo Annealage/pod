@@ -91,6 +91,23 @@ def log(tag, **fields):
     _append(body)
 
 
+_TB_LINES = 10
+
+def exc(tag, e):
+    """Log exception e with its traceback (one `tb` event per line, at most
+    _TB_LINES), so the log names the call site that raised."""
+    log(tag, exc=repr(e).replace(" ", "_"))
+    import io
+    buf = io.StringIO()
+    try:
+        sys.print_exception(e, buf)
+    except AttributeError:        # CPython
+        import traceback
+        traceback.print_exception(type(e), e, e.__traceback__, file=buf)
+    for ln in buf.getvalue().strip().split("\n")[-_TB_LINES:]:
+        log("tb", at=ln.strip().replace(" ", "_"))
+
+
 def seq():
     """Seq the next event will get; events logged so far are [0, seq())."""
     return _seq
