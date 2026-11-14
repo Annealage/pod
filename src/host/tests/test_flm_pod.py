@@ -31,6 +31,8 @@ _swd_dap.C_HALT = 1 << 1
 _swd_dap.C_MASKINTS = 1 << 3
 _swd_dap.S_HALT = 1 << 17
 _swd_dap.S_RESET_ST = 1 << 25
+if not hasattr(_swd_dap, "TransferError"):
+    _swd_dap.TransferError = type("TransferError", (Exception,), {})
 
 import annealage_pod.debug.flm as flm          # noqa: E402
 
@@ -53,6 +55,9 @@ class _FakeCM:
 
     def is_halted(self):
         return self._halted
+
+    def read_dhcsr(self):
+        return 0
 
     def halt(self):
         self.halts += 1
@@ -303,3 +308,54 @@ def test_uninit_after_reset_is_skipped_and_the_reset_error_survives(monkeypatch)
             f.uninit(1)
     with pytest.raises(flm.FLMError, match="state lost"):
         f._call(0x20000061)           # no further calls until reload()
+
+
+class _DropCM(_CallCM):
+    """DHCSR reads fail until the link is re-synced."""
+
+    def __init__(self):
+        super().__init__([0])
+        self.up = False
+        self.reset_halted = 0
+
+    def read_dhcsr(self):
+        if not self.up:
+            raise _swd_dap.TransferError("write_ap 0x0: ack=7")
+        return 0
+
+    def reset_and_halt(self):
+        self.reset_halted += 1
+
+
+class _DropAP(_FakeAP):
+    def __init__(self, cm):
+        super().__init__()
+        self.cm = cm
+        self.timeout = None
+
+    def reconnect(self, timeout_ms=500):
+        self.timeout = timeout_ms
+        self.cm.up = True
+
+
+def test_relink_resyncs_a_port_that_died_after_uninit(monkeypatch):
+    # RT1052: SWD answers ack=7 right after UnInit(program). The flasher must
+    # re-sync, reset-halt and mark the blob for re-upload instead of failing.
+    cm = _DropCM()
+    ap = _DropAP(cm)
+    f = flm.FLMFlasher(ap, cm, _UNIFORM)
+    f._loaded = True
+    f._relink()
+    assert ap.timeout == flm._RELINK_MS
+    assert cm.reset_halted == 1
+    assert f._loaded is False
+
+
+def test_relink_is_a_single_read_on_a_healthy_port(monkeypatch):
+    cm = _DropCM()
+    cm.up = True
+    ap = _DropAP(cm)
+    f = flm.FLMFlasher(ap, cm, _UNIFORM)
+    f._loaded = True
+    f._relink()
+    assert ap.timeout is None and f._loaded is True

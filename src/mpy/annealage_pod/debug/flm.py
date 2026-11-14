@@ -39,7 +39,10 @@
 import time
 
 from .. import diaglog
-from .swd_dap import S_HALT, S_RESET_ST, DHCSR, DBGKEY, C_DEBUGEN, C_HALT, C_MASKINTS
+from .swd_dap import (S_HALT, S_RESET_ST, DHCSR, DBGKEY, C_DEBUGEN, C_HALT,
+                      C_MASKINTS, TransferError)
+
+_RELINK_MS = 30000     # how long to wait for a debug port that dropped
 
 
 class FLMError(Exception):
@@ -71,6 +74,7 @@ class FLMFlasher:
         self.sectors = sorted((int(o), int(s)) for o, s in sectors)
         self._loaded = False
         self._lost = False      # set when a call is lost to a reset or timeout
+        self.written = 0
 
     # ── blob loading ─────────────────────────────────────────────────────
 
@@ -194,6 +198,23 @@ class FLMFlasher:
             return
         if "pc_unInit" in self.algo:
             self._call(self.algo["pc_unInit"], fnc)
+            self._relink()
+
+    def _relink(self):
+        # Some algorithms' UnInit leaves the debug port dead or resets the
+        # target (i.MX RT1052 FlexSPI: SWD answers ack=7 right after
+        # UnInit(program)). Probe the port; if it is gone, re-sync the line
+        # (up to _RELINK_MS), reset-halt the core and mark the algorithm blob
+        # for re-upload. A healthy port costs one DHCSR read.
+        try:
+            self.cm.read_dhcsr()
+            return
+        except TransferError as e:
+            diaglog.log("relink", err=str(e).replace(" ", "_"))
+        self.ap.reconnect(timeout_ms=_RELINK_MS)
+        self.cm.reset_and_halt()
+        self._loaded = False
+        diaglog.log("relink_ok")
 
     def erase_sector(self, addr):
         r = self._call(self.algo["pc_erase_sector"], addr,
@@ -268,7 +289,10 @@ class FLMFlasher:
             raise FLMError("ProgramPage(0x%08x) returned %d" % (addr, r))
 
     def program(self, addr, data, erase=True, verify=True):
+        # self.written counts bytes the algorithm accepted, so a caller can
+        # report them even when UnInit or the verify fails afterwards.
         page = self.page_size
+        self.written = 0
         self.load()
         if erase:
             self.init(1)                       # operation 1 = erase
@@ -282,6 +306,7 @@ class FLMFlasher:
             chunk = data[off:off + page]
             self.program_page(addr + off, chunk)
             off += len(chunk)
+            self.written += len(chunk)
         self.uninit(2)
         if verify:
             self.verify(addr, data)

@@ -444,10 +444,12 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
                 if got == 0:
                     err = "short read"
                     break
-                fl.program(a, bytes(mv[:got]), erase=False, verify=verify)
+                try:
+                    fl.program(a, bytes(mv[:got]), erase=False, verify=verify)
+                finally:
+                    prog["programmed"] += fl.written
                 a += got
                 left -= got
-                prog["programmed"] += got
                 diaglog.drain()
             if err == _INTERRUPTED:
                 err = None

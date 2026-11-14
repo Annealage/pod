@@ -464,7 +464,8 @@ class TestFlmRestore:
         cm.sysreset = _boom
         _patch_session(monkeypatch, cm=cm)
         fake_flasher = types.SimpleNamespace(
-            page_size=64, program=lambda addr, data, erase, verify: None)
+            page_size=64, written=4,
+            program=lambda addr, data, erase, verify: None)
         monkeypatch.setattr(ops, "_require_flm", lambda: fake_flasher)
         monkeypatch.setattr(ops, "_flm_begin", lambda fl: None)
         monkeypatch.setattr(ops, "_flm_erase_range", lambda fl, a, n: None)
@@ -491,9 +492,12 @@ class TestFlmRestore:
 
         def _program(addr, data, erase, verify):
             calls.append(addr)
+            fake_flasher.written = len(data)
             if len(calls) == 2:
+                fake_flasher.written = 0
                 raise RuntimeError("write_dp 0x8: ack=7")
-        fake_flasher = types.SimpleNamespace(page_size=64, program=_program)
+        fake_flasher = types.SimpleNamespace(page_size=64, written=0,
+                                             program=_program)
         monkeypatch.setattr(ops, "_require_flm", lambda: fake_flasher)
         monkeypatch.setattr(ops, "_flm_begin", lambda fl: None)
         monkeypatch.setattr(ops, "_flm_erase_range", lambda fl, a, n: None)
@@ -634,7 +638,7 @@ class TestFlmFailureFinish:
     def test_flash_stream_interrupt_halts_instead_of_resuming(self, monkeypatch):
         cm = _FakeCM()
         _patch_session(monkeypatch, cm=cm)
-        fl = types.SimpleNamespace(cm=cm, page_size=64, reload=lambda: None,
+        fl = types.SimpleNamespace(cm=cm, page_size=64, written=0, reload=lambda: None,
                                    program=lambda *a, **k: None)
         monkeypatch.setattr(ops, "_require_flm", lambda: fl)
         monkeypatch.setattr(ops, "_flm_erase_range", lambda f, a, n: None)
