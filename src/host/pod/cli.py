@@ -802,7 +802,8 @@ def cmd_dut_flash(args):
         result = pod.flash_dut(args.image, target=args.target, addr=addr,
                                keep_attached=args.keep_attached,
                                mass_erase=args.mass_erase,
-                               force=args.force, capture_log=not args.no_log)
+                               force=args.force, capture_log=not args.no_log,
+                               verify=not args.no_verify)
     except PodConflictError as exc:
         print(f"pod dut flash: {exc}", file=sys.stderr)
         return 1
@@ -1562,6 +1563,8 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
                    help="Bump another caller's USB/IP session instead of refusing")
     p.add_argument("--no-log", action="store_true", dest="no_log",
                    help="Do not capture the pod's debug log during the flash")
+    p.add_argument("--no-verify", action="store_true", dest="no_verify",
+                   help="Skip the read-back compare after programming")
 
     # dut erase
     p = dut_sub.add_parser("erase", help="Erase the entire DUT flash via the pod")

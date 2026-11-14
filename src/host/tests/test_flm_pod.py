@@ -370,3 +370,41 @@ def test_resilient_also_recovers_from_a_pio_block_transfer_error():
     f, ap, cm, fn, calls = _dropping(_swd_dap.SWDError)
     assert f._resilient(fn) == "done"
     assert cm.reset_halted == 1
+
+
+def _verify_flasher(first_raises, second_ok=True):
+    """Flasher whose verify() fails once with a mismatch after a relink."""
+    cm = _DropCM()
+    ap = _DropAP()
+    f = flm.FLMFlasher(ap, cm, _UNIFORM)
+    f._loaded = True
+    events = []
+    state = {"n": 0}
+
+    def verify(addr, data):
+        state["n"] += 1
+        events.append("verify")
+        if state["n"] == 1:
+            if first_raises == "link":
+                raise _swd_dap.SWDError("RDBUFF read ack=2")
+        if state["n"] == 2 and first_raises == "link":
+            raise flm.FLMError("verify mismatch")       # unmapped after relink
+        if state["n"] >= 3 and not second_ok:
+            raise flm.FLMError("verify mismatch")
+    f.verify = verify
+    f.init = lambda fnc, **k: events.append("init%d" % fnc)
+    f.uninit = lambda fnc: events.append("uninit%d" % fnc)
+    return f, events
+
+
+def test_verify_remaps_the_flash_after_a_relink():
+    f, events = _verify_flasher("link")
+    f._verify(0x1000, b"\x00" * 8)
+    assert events == ["verify", "verify", "init3", "verify", "uninit3"]
+
+
+def test_verify_mismatch_without_a_relink_is_not_retried():
+    f, events = _verify_flasher("none")
+    f.verify = lambda a, d: (_ for _ in ()).throw(flm.FLMError("verify mismatch"))
+    with pytest.raises(flm.FLMError):
+        f._verify(0x1000, b"\x00" * 8)

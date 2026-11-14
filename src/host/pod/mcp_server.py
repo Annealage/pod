@@ -893,7 +893,8 @@ def handle_dut_gdb(label: str, listen_port: int = 0) -> dict:
 def handle_dut_flash(label: str, image: str, target: str = None,
                      addr: int = 0, keep_attached: bool = False,
                      mass_erase: bool = False,
-                     force: bool = False, capture_log: bool = True) -> dict:
+                     force: bool = False, capture_log: bool = True,
+                     verify: bool = True) -> dict:
     """Flash a firmware image to the DUT via the pod (streamed, no pod FS).
 
     Accepts a flat binary or an ELF file (detected by magic, not extension).
@@ -917,7 +918,7 @@ def handle_dut_flash(label: str, image: str, target: str = None,
     return dict(backend.flash_dut(image, target=target, addr=addr,
                                   keep_attached=keep_attached,
                                   mass_erase=mass_erase, force=force,
-                                  capture_log=capture_log),
+                                  capture_log=capture_log, verify=verify),
                 backend=backend.backend_name)
 
 
@@ -1908,6 +1909,11 @@ def build_server():
                             "description": "Erase the entire DUT flash before programming.",
                             "default": False,
                         },
+                        "verify": {
+                            "type": "boolean",
+                            "description": "Read the image back and compare after programming (default true). Set false when the part cannot be read back through the memory map after the flash algorithm's UnInit.",
+                            "default": True,
+                        },
                         "force": {
                             "type": "boolean",
                             "description": "Bump another caller's USB/IP session instead of refusing. Does not force the pod's own single-import refusal if the pod itself still refuses.",
@@ -2385,7 +2391,8 @@ def build_server():
                     arguments.get("keep_attached", False),
                     arguments.get("mass_erase", False),
                     arguments.get("force", False),
-                    capture_log=arguments.get("capture_log", True))
+                    capture_log=arguments.get("capture_log", True),
+                    verify=arguments.get("verify", True))
             elif name == "dut_erase":
                 result = await asyncio.to_thread(
                     handle_dut_erase, arguments["label"],

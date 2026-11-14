@@ -75,6 +75,7 @@ class FLMFlasher:
         self._loaded = False
         self._lost = False      # set when a call is lost to a reset or timeout
         self.written = 0
+        self._relinks = 0       # debug-port re-syncs done by _resilient
 
     # ── blob loading ─────────────────────────────────────────────────────
 
@@ -215,8 +216,27 @@ class FLMFlasher:
         self.ap.reconnect(timeout_ms=_RELINK_MS)
         self.cm.reset_and_halt()
         self._loaded = False
+        self._relinks += 1
         diaglog.log("relink_ok")
         return fn()
+
+    def _verify(self, addr, data):
+        # Verify after UnInit(program). If the port had to be re-synced during
+        # the verify, the reset that followed left the flash unmapped on some
+        # parts (i.MX RT1052 booted from the serial downloader reads 0x40404040),
+        # so a mismatch is retried once after Init(verify), which maps it.
+        n = self._relinks
+        try:
+            self._resilient(lambda: self.verify(addr, data))
+            return
+        except FLMError:
+            if self._relinks == n:
+                raise
+        self.init(3)                           # operation 3 = verify
+        try:
+            self._resilient(lambda: self.verify(addr, data))
+        finally:
+            self.uninit(3)
 
     def erase_sector(self, addr):
         r = self._call(self.algo["pc_erase_sector"], addr,
@@ -311,7 +331,7 @@ class FLMFlasher:
             self.written += len(chunk)
         self.uninit(2)
         if verify:
-            self._resilient(lambda: self.verify(addr, data))
+            self._verify(addr, data)
         return True
 
     def verify(self, addr, data, chunk_words=256):

@@ -26,6 +26,7 @@ def swd_dap(monkeypatch):
     import annealage_pod.debug  # noqa: F401 - parent package for the relative import
     pio = types.ModuleType("annealage_pod.debug.swd_pio")
     pio.SWD_OK, pio.SWD_WAIT, pio.SWD_FAULT = 1, 2, 4
+    pio.SWDError = type("SWDError", (Exception,), {})
     monkeypatch.setitem(sys.modules, "annealage_pod.debug.swd_pio", pio)
     spec = importlib.util.spec_from_file_location(
         "annealage_pod.debug._swd_dap_under_test", _PATH)
