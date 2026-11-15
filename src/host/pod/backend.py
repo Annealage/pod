@@ -35,7 +35,8 @@ class DebugBackend(ABC):
 
     @abstractmethod
     def reset_dut(self, mode: str = "sysreset", keep_attached: bool = False,
-                  force: bool = False) -> dict: ...
+                  force: bool = False,
+                  hold_ms: int | None = None) -> dict: ...
 
     @abstractmethod
     def halt_dut(self, keep_attached: bool = False,

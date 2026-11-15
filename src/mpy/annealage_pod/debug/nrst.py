@@ -68,6 +68,28 @@ def release():
     return p.value()
 
 
+def release_now():
+    """Release the line with no settle delay, for callers racing the DUT's boot."""
+    _pin(1).value(1)
+
+
+# RP2350 SIO GPIO_IN: the input level of GPIO0-31 whatever function each pin has,
+# so reading it does not disturb the PIO that owns the SWD pins.
+_SIO_GPIO_IN = 0xD0000004
+
+
+def levels():
+    """Return the input level (0/1) of the DUT-facing nRST, SWDIO and SWCLK pins."""
+    import machine
+
+    v = machine.mem32[_SIO_GPIO_IN]
+    return {
+        "nrst": (v >> _rp2_pinmap.NRST) & 1,
+        "swdio": (v >> _rp2_pinmap.SWD_SWDIO) & 1,
+        "swclk": (v >> _rp2_pinmap.SWD_SWCLK) & 1,
+    }
+
+
 def pulse(ms=PULSE_MS):
     """Assert reset for `ms`, then release. Returns the line level after release.
 

@@ -186,59 +186,55 @@ def flm_algo_info():
 _RESYNC_MS = 3000       # how long to retry a silent debug port before failing
 
 
-# Set when _halt_under_nrst left the core halted at the reset vector; the next
+# Set when _halt_under_nrst left the core halted just after a reset; the next
 # _reset_halt then has nothing to do (a second reset could lose the halt on
 # parts that clear their debug state on reset).
 _held_at_reset = False
 
+_RACE_MS = 1000         # per-attempt window for catching the DUT after nRST release
+
 
 def _halt_under_nrst(dp, ap):
-    # Connect-under-reset: hold the DUT's nRST low, connect to the debug port,
-    # arm the reset vector catch and halt request, then release nRST so the core
-    # stops at its first instruction before any flash code runs. Used when the
-    # port does not answer with the DUT running (bad or half-written image that
-    # resets or reconfigures the debug pins). Each attempt re-pulses nRST.
+    # Reset-then-race halt for a DUT whose debug port does not answer while it
+    # runs (a bad or half-written image that resets or reconfigures the debug
+    # pins). Some parts (a POR-style reset input) hold the whole debug logic in
+    # reset while nRST is low and clear any halt request on release, so nothing
+    # can be armed under reset. Pulse nRST, release it, then retry the connect
+    # in a tight loop from the release instant and write the halt request as
+    # soon as the port answers, before the image can disturb the pins. No
+    # logging or sleeping inside the loop: the window is tens of ms.
     global _held_at_reset
     from . import nrst
+    halt = swd_dap.DBGKEY | swd_dap.C_DEBUGEN | swd_dap.C_HALT
     last = None
     for attempt in range(3):
         nrst.assert_reset()
-        time.sleep_ms(10 if attempt == 0 else nrst.PULSE_MS)
-        try:
-            t0 = time.ticks_ms()
-            while True:
-                try:
-                    dp.connect()
-                    break
-                except swd_dap.LinkError:
-                    if time.ticks_diff(time.ticks_ms(), t0) > 500:
-                        raise
-                    time.sleep_ms(10)
-            ap._csw = None
-            ap.write32(swd_dap.DEMCR,
-                       swd_dap.DEMCR_TRCENA | swd_dap.DEMCR_VC_CORERESET)
-            ap.write32(swd_dap.DHCSR,
-                       swd_dap.DBGKEY | swd_dap.C_DEBUGEN | swd_dap.C_HALT)
-        except swd_dap.LinkError as e:
-            last = e
-            diaglog.log("nrst_connect_fail", n=attempt,
-                        err=str(e).replace(" ", "_"))
-            nrst.release()
-            continue
-        nrst.release()
-        try:
-            for _ in range(100):
+        time.sleep_ms(nrst.PULSE_MS)
+        nrst.release_now()
+        t0 = time.ticks_ms()
+        fails = 0
+        dhcsr = 0
+        while time.ticks_diff(time.ticks_ms(), t0) < _RACE_MS:
+            try:
+                dp.connect()
+                ap._csw = None
+                ap.write32(swd_dap.DHCSR, halt)
                 dhcsr = ap.read32(swd_dap.DHCSR)
                 if dhcsr & swd_dap.S_HALT:
-                    ap.write32(swd_dap.DEMCR, swd_dap.DEMCR_TRCENA)
-                    diaglog.log("nrst_halt", n=attempt, dhcsr=diaglog.h(dhcsr))
-                    _held_at_reset = True
-                    return
-        except swd_dap.LinkError as e:
-            last = e
-        diaglog.log("nrst_no_halt", n=attempt)
+                    break
+            except swd_dap.LinkError as e:
+                last = e
+                fails += 1
+        if dhcsr & swd_dap.S_HALT:
+            ap.write32(swd_dap.DEMCR, swd_dap.DEMCR_TRCENA)
+            diaglog.log("nrst_halt", n=attempt, fails=fails,
+                        dhcsr=diaglog.h(dhcsr))
+            _held_at_reset = True
+            return
+        diaglog.log("nrst_no_halt", n=attempt, fails=fails,
+                    err=str(last).replace(" ", "_"))
     raise last if last is not None else swd_dap.TransferError(
-        "connect under reset failed")
+        "connect after nRST reset failed")
 
 
 def _reset_halt(cm):
@@ -740,7 +736,7 @@ def flash_crc(addr, length, clkdiv=swd_pio.DEFAULT_CLKDIV):
 
 
 @_guarded('reset')
-def reset(mode="sysreset", clkdiv=swd_pio.DEFAULT_CLKDIV):
+def reset(mode="sysreset", clkdiv=swd_pio.DEFAULT_CLKDIV, hold_ms=None):
     # "nrst" is handled before _ensure() because it is the reset path of last
     # resort: it drives the dedicated reset wire and must work when SWD does not
     # (unpowered, wedged, or locked target), so it must not require a debug
@@ -749,7 +745,9 @@ def reset(mode="sysreset", clkdiv=swd_pio.DEFAULT_CLKDIV):
     if mode == "nrst":
         from . import nrst as _nrst
 
-        return {"ok": True, "mode": mode, "level": _nrst.pulse()}
+        level = _nrst.pulse(hold_ms if hold_ms else _nrst.PULSE_MS)
+        return {"ok": True, "mode": mode, "level": level,
+                "pins": _nrst.levels()}
     if mode not in ("sysreset", "halt"):
         raise ValueError("ops.reset() unknown mode: {!r}".format(mode))
     dp, ap, cm = _ensure(clkdiv, under_reset=(mode == "halt"))

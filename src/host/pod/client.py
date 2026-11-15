@@ -1266,7 +1266,7 @@ class Pod(DebugBackend):
         return stolen
 
     def reset_dut(self, mode: str = "sysreset", keep_attached: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, hold_ms: int | None = None) -> dict:
         """Reset the DUT: 'sysreset'/'halt' over the on-pod debug probe, or
         'nrst' over the dedicated reset wire.
 
@@ -1276,7 +1276,9 @@ class Pod(DebugBackend):
         but no carrier hardware, and is the path of last resort because it does
         not need a working SWD session. Its result carries "level", the reset
         line after release: 0 means the line did not come back up, so the DUT
-        has no reset pull-up or is holding its own reset. Power-cycle reset
+        has no reset pull-up or is holding its own reset, and "pins", the input
+        level (0/1) of the nRST, SWDIO and SWCLK pins after the pulse. hold_ms
+        sets how long nRST is held low (default 50). Power-cycle reset
         ('power') does need carrier hardware and is not available here.
 
         Detaches a live USB/IP session first (resetting the DUT mid-forward
@@ -1286,8 +1288,9 @@ class Pod(DebugBackend):
         """
         stolen = self._guard_live_attach(keep_attached, force=force)
         out = self.exec(
-            "import annealage_pod.debug.ops as o; print(o.reset(%r, caller=%r))"
-            % (mode, self.caller)
+            "import annealage_pod.debug.ops as o; "
+            "print(o.reset(%r, caller=%r, hold_ms=%r))"
+            % (mode, self.caller, hold_ms)
         )
         result = _last_dict(out)
         if stolen:

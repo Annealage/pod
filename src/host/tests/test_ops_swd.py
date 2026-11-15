@@ -679,31 +679,36 @@ class TestFlmFailureFinish:
         assert cm.sysreset_called is True      # DUT restarted, not left halted
 
 
-class TestConnectUnderReset:
-    """_halt_under_nrst holds nRST low while connecting and halts the core."""
+class TestConnectAfterNrst:
+    """_halt_under_nrst pulses nRST, releases it, then races the connect and halt."""
 
     @pytest.fixture(autouse=True)
     def _env(self, monkeypatch):
+        clock = [0]
+
+        def ticks():
+            clock[0] += 1
+            return clock[0]
+
         monkeypatch.setattr(ops, "time", types.SimpleNamespace(
-            ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0,
+            ticks_ms=ticks, ticks_diff=lambda a, b: a - b,
             sleep_ms=lambda n: None))
-        for name, val in (("DEMCR", 0xE000EDFC), ("DEMCR_TRCENA", 1 << 24),
-                          ("DEMCR_VC_CORERESET", 1), ("C_DEBUGEN", 1),
-                          ("C_HALT", 2), ("S_HALT", 1 << 17),
+        for name, val in (("DHCSR", 0xE000EDF0), ("DBGKEY", 0xA05F << 16),
+                          ("DEMCR", 0xE000EDFC), ("DEMCR_TRCENA", 1 << 24),
+                          ("C_DEBUGEN", 1), ("C_HALT", 2), ("S_HALT", 1 << 17),
                           ("TransferError", type("TransferError", (Exception,), {}))):
             monkeypatch.setattr(ops.swd_dap, name, val, raising=False)
         monkeypatch.setattr(ops.swd_dap, "LinkError", ops.swd_dap.TransferError,
                             raising=False)
-        self.events = []
-        ev = self.events
+        self.events = ev = []
         nrst = types.ModuleType("annealage_pod.debug.nrst")
         nrst.PULSE_MS = 50
         nrst.assert_reset = lambda: ev.append("low")
-        nrst.release = lambda: ev.append("release")
+        nrst.release_now = lambda: ev.append("release")
         monkeypatch.setitem(sys.modules, "annealage_pod.debug.nrst", nrst)
         monkeypatch.setattr(ops, "_held_at_reset", False)
 
-    def _dp_ap(self, dead_connects):
+    def _dp_ap(self, dead_connects, halts=True):
         ev = self.events
         err = ops.swd_dap.TransferError
 
@@ -723,19 +728,26 @@ class TestConnectUnderReset:
                 ev.append(("w", a, v))
 
             def read32(self, a):
-                return 1 << 17
+                return (1 << 17) if halts else 0
 
         return DP(), AP()
 
-    def test_halt_is_armed_before_nrst_is_released(self):
-        dp, ap = self._dp_ap(0)
+    def test_connect_is_attempted_only_after_release_and_retried_until_it_answers(self):
+        dp, ap = self._dp_ap(5)
         ops._halt_under_nrst(dp, ap)
-        assert self.events.index("connect") < self.events.index("release")
-        assert ("w", ops.swd_dap.DHCSR, ops.swd_dap.DBGKEY | 3) in self.events
-        assert self.events[0] == "low"
+        assert self.events[:2] == ["low", "release"]
+        assert self.events.index("release") < self.events.index("connect")
+        assert ("w", 0xE000EDF0, (0xA05F << 16) | 3) in self.events
         assert ops._held_at_reset is True
 
-    def test_reset_halt_is_skipped_once_after_connect_under_reset(self):
+    def test_raises_the_link_error_when_the_port_never_answers(self):
+        dp, ap = self._dp_ap(10 ** 9)
+        with pytest.raises(ops.swd_dap.TransferError):
+            ops._halt_under_nrst(dp, ap)
+        assert self.events.count("low") == 3
+        assert ops._held_at_reset is False
+
+    def test_reset_halt_is_skipped_once_after_connect_after_nrst(self):
         ops._held_at_reset = True
         calls = []
         cm = types.SimpleNamespace(reset_and_halt=lambda: calls.append(1))

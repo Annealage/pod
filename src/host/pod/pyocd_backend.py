@@ -187,7 +187,7 @@ class PyocdBackend(DebugBackend):
             return self._failed(exc)
 
     def reset_dut(self, mode: str = "sysreset", keep_attached: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, hold_ms: int | None = None) -> dict:
         if mode not in ("sysreset", "halt", "nrst"):
             raise ValueError("reset mode %r unknown (sysreset, halt, nrst)" % mode)
         try:

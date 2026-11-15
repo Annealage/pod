@@ -983,7 +983,8 @@ def handle_dut_flm(label: str, device: str = None, pack: str = None,
 
 
 def handle_dut_reset(label: str, mode: str = "sysreset",
-                     keep_attached: bool = False, force: bool = False) -> dict:
+                     keep_attached: bool = False, force: bool = False,
+                     hold_ms: int | None = None) -> dict:
     """Reset the DUT via the pod ('sysreset' to run, 'halt' to catch reset,
     'nrst' to pulse the dedicated reset wire instead of going over SWD).
 
@@ -999,7 +1000,8 @@ def handle_dut_reset(label: str, mode: str = "sysreset",
     """
     backend = _debug_for(label)
     return dict(backend.reset_dut(mode=mode, keep_attached=keep_attached,
-                                  force=force), backend=backend.backend_name)
+                                  force=force, hold_ms=hold_ms),
+                backend=backend.backend_name)
 
 
 # ── dut: USB/IP link ────────────────────────────────────────────────────────
@@ -1899,6 +1901,10 @@ def build_server():
                             "type": "string",
                             "description": "CMSIS device name (e.g. 'nRF52840_xxAA') to resolve the flash algorithm for, overriding the registry's declared target_family (optional).",
                         },
+                        "hold_ms": {
+                            "type": "integer",
+                            "description": "mode nrst only: ms to hold nRST low (default 50). The result lists the nRST/SWDIO/SWCLK pin levels.",
+                        },
                         "keep_attached": {
                             "type": "boolean",
                             "description": "Do not detach a live USB/IP session first (risks a forwarder wedge).",
@@ -2405,7 +2411,8 @@ def build_server():
                     handle_dut_reset, arguments["label"],
                     arguments.get("mode", "sysreset"),
                     arguments.get("keep_attached", False),
-                    arguments.get("force", False))
+                    arguments.get("force", False),
+                    hold_ms=arguments.get("hold_ms"))
             elif name == "dut_flm":
                 result = await asyncio.to_thread(
                     handle_dut_flm, arguments["label"],

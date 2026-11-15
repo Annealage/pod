@@ -830,7 +830,7 @@ def cmd_dut_reset(args):
     pod = debug_backend(entry)
     try:
         result = pod.reset_dut(mode=args.mode, keep_attached=args.keep_attached,
-                               force=args.force)
+                               force=args.force, hold_ms=args.hold_ms)
     except PodConflictError as exc:
         print(f"pod dut reset: {exc}", file=sys.stderr)
         return 1
@@ -1583,6 +1583,10 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
                    choices=["sysreset", "halt", "nrst"],
                    help="Reset method: sysreset/halt over SWD, or nrst to pulse "
                         "the dedicated reset wire (default: sysreset)")
+    p.add_argument("--hold-ms", type=int, default=None, dest="hold_ms",
+                   help="With --mode nrst: hold nRST low this many ms "
+                        "(default 50); the result lists the nRST/SWDIO/SWCLK "
+                        "pin levels after the pulse")
     p.add_argument("--keep-attached", action="store_true", dest="keep_attached",
                    help="Do not detach a live USB/IP session first (risks a wedge)")
     p.add_argument("--force", action="store_true",
