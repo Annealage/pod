@@ -126,6 +126,10 @@ REFUSED_MARKERS = ("connection reset by peer", "connection refused")
 # rather than falling into the generic "exception on the pod" bucket.
 SWD_BUSY_MARKERS = ("annealage-pod: swd busy",)
 
+# How long exec() waits out the pod's sticky SWD window (another caller used
+# the session moments ago) before reporting it busy.
+SWD_STICKY_RETRY_S = 8.0
+
 
 def _classify_exec_failure(stderr, stdout):
     """Best-effort label for why a pod exec failed, from ampremote output.
@@ -583,11 +587,21 @@ class Pod(DebugBackend):
         so the failure mode is legible.
         """
         argv = self._argv("exec", code)
-        result = self._runner(argv, capture_output=True, text=True)
-        if getattr(result, "returncode", 0):
-            raise PodExecError("exec", result.returncode, result.stdout,
-                               getattr(result, "stderr", ""), caller=self.caller)
-        return result.stdout
+        deadline = time.monotonic() + SWD_STICKY_RETRY_S
+        while True:
+            result = self._runner(argv, capture_output=True, text=True)
+            if not getattr(result, "returncode", 0):
+                return result.stdout
+            blob = ((result.stdout or "") + (getattr(result, "stderr", "") or "")).lower()
+            # Only the sticky window (lease already released) is waited out;
+            # a lease still held by another caller is reported at once.
+            if (not any(s in blob for s in SWD_BUSY_MARKERS)
+                    or "lease released" not in blob
+                    or time.monotonic() >= deadline):
+                raise PodExecError("exec", result.returncode, result.stdout,
+                                   getattr(result, "stderr", ""),
+                                   caller=self.caller)
+            time.sleep(1.0)
 
     def eval(self, expr: str) -> str:
         """Evaluate a MicroPython expression on the pod and return the result string."""

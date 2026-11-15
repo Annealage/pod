@@ -6,7 +6,7 @@ import pytest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from pod.client import Pod
+from pod.client import Pod, PodExecError
 
 
 ADDRESS = "192.168.0.121"
@@ -1915,3 +1915,31 @@ class TestCallerIdentity:
     def test_a_client_carries_one(self):
         p = Pod(address=ADDRESS, repl_port=PORT)
         assert p.caller and isinstance(p.caller, str)
+
+
+class TestExecWaitsOutStickyWindow:
+    def _pod(self, outputs, monkeypatch):
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            rc, err = outputs.pop(0)
+            return SimpleNamespace(returncode=rc, stdout="out", stderr=err)
+
+        monkeypatch.setattr("pod.client.time.sleep", lambda s: None)
+        return Pod(address=ADDRESS, repl_port=PORT, runner=runner), calls
+
+    STICKY = ("Exception: annealage-pod: SWD BUSY - used by a 1s ago, "
+              "lease released; retry in 4s")
+
+    def test_sticky_refusal_is_retried(self, monkeypatch):
+        p, calls = self._pod([(1, self.STICKY), (0, "")], monkeypatch)
+        assert p.exec("x") == "out"
+        assert len(calls) == 2
+
+    def test_held_lease_is_reported_at_once(self, monkeypatch):
+        held = "Exception: annealage-pod: SWD BUSY - held by a 2s ago"
+        p, calls = self._pod([(1, held), (0, "")], monkeypatch)
+        with pytest.raises(PodExecError):
+            p.exec("x")
+        assert len(calls) == 1
