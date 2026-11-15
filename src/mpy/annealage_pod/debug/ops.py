@@ -321,8 +321,15 @@ def _flm_begin(flm_fl):
         # The previous algorithm's UnInit can leave the debug port silent for a
         # short time (ack=7); re-sync the line and try once more.
         diaglog.log("begin_relink", err=str(e).replace(" ", "_"))
-        flm_fl.ap.reconnect(timeout_ms=_RESYNC_MS)
-        _reset_halt(flm_fl.cm)
+        try:
+            flm_fl.ap.reconnect(timeout_ms=_RESYNC_MS)
+            _reset_halt(flm_fl.cm)
+        except swd_dap.LinkError as e2:
+            # Still silent (the DUT is in reset or its AHB-AP is stuck): reset
+            # it over nRST and halt it as it comes up.
+            diaglog.log("begin_nrst", err=str(e2).replace(" ", "_"))
+            _halt_under_nrst(flm_fl.ap.dp, flm_fl.ap)
+            _reset_halt(flm_fl.cm)
     # Reading DHCSR clears the reset-status bit the catch left set, so a later
     # algorithm call reports only resets that happen during it.
     diaglog.log("flm_begin", dhcsr=diaglog.h(flm_fl.cm.read_dhcsr()))

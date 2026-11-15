@@ -754,3 +754,35 @@ class TestConnectAfterNrst:
         ops._reset_halt(cm)
         ops._reset_halt(cm)
         assert calls == [1]
+
+
+class TestFlmBeginNrstFallback:
+    def test_falls_back_to_nrst_race_when_the_relink_also_fails(self, monkeypatch):
+        err = type("TransferError", (Exception,), {})
+        monkeypatch.setattr(ops.swd_dap, "LinkError", err, raising=False)
+        calls = []
+
+        class AP:
+            dp = object()
+
+            def reconnect(self, timeout_ms):
+                raise err("write_dp 0x8: WAIT")
+
+        class CM:
+            def read_dhcsr(self):
+                return 0
+
+        fl = types.SimpleNamespace(ap=AP(), cm=CM(),
+                                   reload=lambda: calls.append("reload"))
+        resets = iter([err("write_ap 0xc: WAIT")])
+
+        def reset_halt(cm):
+            e = next(resets, None)
+            if e:
+                raise e
+
+        monkeypatch.setattr(ops, "_reset_halt", reset_halt)
+        monkeypatch.setattr(ops, "_halt_under_nrst",
+                            lambda dp, ap: calls.append("race"))
+        ops._flm_begin(fl)
+        assert calls == ["race", "reload"]
