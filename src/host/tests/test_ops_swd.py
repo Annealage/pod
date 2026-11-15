@@ -108,7 +108,7 @@ class _FakeCM:
 def _patch_session(monkeypatch, cm=None, ap=None):
     """Make _ensure() return a fake (dp, ap, cm) without real SWD."""
     cm = cm or _FakeCM()
-    monkeypatch.setattr(ops, "_ensure", lambda clkdiv=8: (object(), ap, cm))
+    monkeypatch.setattr(ops, "_ensure", lambda clkdiv=8, **kw: (object(), ap, cm))
     return cm
 
 
@@ -677,3 +677,68 @@ class TestFlmFailureFinish:
 
         assert cm.reset_halt_called is False
         assert cm.sysreset_called is True      # DUT restarted, not left halted
+
+
+class TestConnectUnderReset:
+    """_halt_under_nrst holds nRST low while connecting and halts the core."""
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.setattr(ops, "time", types.SimpleNamespace(
+            ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0,
+            sleep_ms=lambda n: None))
+        for name, val in (("DEMCR", 0xE000EDFC), ("DEMCR_TRCENA", 1 << 24),
+                          ("DEMCR_VC_CORERESET", 1), ("C_DEBUGEN", 1),
+                          ("C_HALT", 2), ("S_HALT", 1 << 17),
+                          ("TransferError", type("TransferError", (Exception,), {}))):
+            monkeypatch.setattr(ops.swd_dap, name, val, raising=False)
+        monkeypatch.setattr(ops.swd_dap, "LinkError", ops.swd_dap.TransferError,
+                            raising=False)
+        self.events = []
+        ev = self.events
+        nrst = types.ModuleType("annealage_pod.debug.nrst")
+        nrst.PULSE_MS = 50
+        nrst.assert_reset = lambda: ev.append("low")
+        nrst.release = lambda: ev.append("release")
+        monkeypatch.setitem(sys.modules, "annealage_pod.debug.nrst", nrst)
+        monkeypatch.setattr(ops, "_held_at_reset", False)
+
+    def _dp_ap(self, dead_connects):
+        ev = self.events
+        err = ops.swd_dap.TransferError
+
+        class DP:
+            n = 0
+
+            def connect(self):
+                DP.n += 1
+                if DP.n <= dead_connects:
+                    raise err("read_dp 0x0: ack=7")
+                ev.append("connect")
+
+        class AP:
+            _csw = 1
+
+            def write32(self, a, v):
+                ev.append(("w", a, v))
+
+            def read32(self, a):
+                return 1 << 17
+
+        return DP(), AP()
+
+    def test_halt_is_armed_before_nrst_is_released(self):
+        dp, ap = self._dp_ap(0)
+        ops._halt_under_nrst(dp, ap)
+        assert self.events.index("connect") < self.events.index("release")
+        assert ("w", ops.swd_dap.DHCSR, ops.swd_dap.DBGKEY | 3) in self.events
+        assert self.events[0] == "low"
+        assert ops._held_at_reset is True
+
+    def test_reset_halt_is_skipped_once_after_connect_under_reset(self):
+        ops._held_at_reset = True
+        calls = []
+        cm = types.SimpleNamespace(reset_and_halt=lambda: calls.append(1))
+        ops._reset_halt(cm)
+        ops._reset_halt(cm)
+        assert calls == [1]

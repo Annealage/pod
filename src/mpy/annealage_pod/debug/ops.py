@@ -186,8 +186,72 @@ def flm_algo_info():
 _RESYNC_MS = 3000       # how long to retry a silent debug port before failing
 
 
-def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV):
-    global _dp, _ap, _cm, _fpb, _dwt, _flm
+# Set when _halt_under_nrst left the core halted at the reset vector; the next
+# _reset_halt then has nothing to do (a second reset could lose the halt on
+# parts that clear their debug state on reset).
+_held_at_reset = False
+
+
+def _halt_under_nrst(dp, ap):
+    # Connect-under-reset: hold the DUT's nRST low, connect to the debug port,
+    # arm the reset vector catch and halt request, then release nRST so the core
+    # stops at its first instruction before any flash code runs. Used when the
+    # port does not answer with the DUT running (bad or half-written image that
+    # resets or reconfigures the debug pins). Each attempt re-pulses nRST.
+    global _held_at_reset
+    from . import nrst
+    last = None
+    for attempt in range(3):
+        nrst.assert_reset()
+        time.sleep_ms(10 if attempt == 0 else nrst.PULSE_MS)
+        try:
+            t0 = time.ticks_ms()
+            while True:
+                try:
+                    dp.connect()
+                    break
+                except swd_dap.LinkError:
+                    if time.ticks_diff(time.ticks_ms(), t0) > 500:
+                        raise
+                    time.sleep_ms(10)
+            ap._csw = None
+            ap.write32(swd_dap.DEMCR,
+                       swd_dap.DEMCR_TRCENA | swd_dap.DEMCR_VC_CORERESET)
+            ap.write32(swd_dap.DHCSR,
+                       swd_dap.DBGKEY | swd_dap.C_DEBUGEN | swd_dap.C_HALT)
+        except swd_dap.LinkError as e:
+            last = e
+            diaglog.log("nrst_connect_fail", n=attempt,
+                        err=str(e).replace(" ", "_"))
+            nrst.release()
+            continue
+        nrst.release()
+        try:
+            for _ in range(100):
+                dhcsr = ap.read32(swd_dap.DHCSR)
+                if dhcsr & swd_dap.S_HALT:
+                    ap.write32(swd_dap.DEMCR, swd_dap.DEMCR_TRCENA)
+                    diaglog.log("nrst_halt", n=attempt, dhcsr=diaglog.h(dhcsr))
+                    _held_at_reset = True
+                    return
+        except swd_dap.LinkError as e:
+            last = e
+        diaglog.log("nrst_no_halt", n=attempt)
+    raise last if last is not None else swd_dap.TransferError(
+        "connect under reset failed")
+
+
+def _reset_halt(cm):
+    global _held_at_reset
+    if _held_at_reset:
+        _held_at_reset = False
+        return
+    cm.reset_and_halt()
+
+
+def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV, under_reset=False):
+    global _dp, _ap, _cm, _fpb, _dwt, _flm, _held_at_reset
+    _held_at_reset = False
     if _dp is not None and _dp.swd.clkdiv != clkdiv:
         # A prior call built the SWD stack at a different clock. A running PIO
         # state machine's divisor can't be retuned in place, so drop the whole
@@ -223,7 +287,10 @@ def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV):
             if t0 is None:
                 t0 = time.ticks_ms()
             elif time.ticks_diff(time.ticks_ms(), t0) > _RESYNC_MS:
-                raise
+                if not under_reset:
+                    raise
+                _halt_under_nrst(_dp, _ap)
+                break
             time.sleep_ms(20)
     return _dp, _ap, _cm
 
@@ -253,13 +320,13 @@ def _flm_begin(flm_fl):
     # reloaded because the reset and any earlier resume let the DUT run its own
     # firmware over the load region.
     try:
-        flm_fl.cm.reset_and_halt()
+        _reset_halt(flm_fl.cm)
     except swd_dap.LinkError as e:
         # The previous algorithm's UnInit can leave the debug port silent for a
         # short time (ack=7); re-sync the line and try once more.
         diaglog.log("begin_relink", err=str(e).replace(" ", "_"))
         flm_fl.ap.reconnect(timeout_ms=_RESYNC_MS)
-        flm_fl.cm.reset_and_halt()
+        _reset_halt(flm_fl.cm)
     # Reading DHCSR clears the reset-status bit the catch left set, so a later
     # algorithm call reports only resets that happen during it.
     diaglog.log("flm_begin", dhcsr=diaglog.h(flm_fl.cm.read_dhcsr()))
@@ -383,7 +450,7 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
     # covered region once (so a multi-page image is not partially erased),
     # then feed the image in page-sized chunks with erase=False so the whole
     # file is never resident in pod RAM (_flm_program_file).
-    dp, ap, cm = _ensure(clkdiv)
+    dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     f = open(path, "rb")
     err = _INTERRUPTED
@@ -426,7 +493,7 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     import socket
 
     diaglog.log("flash_stream", addr=diaglog.h(addr), len=total_len, chunk=chunk)
-    dp, ap, cm = _ensure(clkdiv)
+    dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     page = fl.page_size
     err = _INTERRUPTED
@@ -510,7 +577,7 @@ def erase_all(clkdiv=swd_pio.DEFAULT_CLKDIV):
     # yet. Past it, _flm_finish always runs, including on Ctrl-C: it restarts
     # the DUT if the erase never began, and otherwise reset-halts it (see
     # _flm_finish). Setup and erase errors are returned, not raised.
-    dp, ap, cm = _ensure(clkdiv)
+    dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     err = _INTERRUPTED
     touched = False
@@ -685,9 +752,9 @@ def reset(mode="sysreset", clkdiv=swd_pio.DEFAULT_CLKDIV):
         return {"ok": True, "mode": mode, "level": _nrst.pulse()}
     if mode not in ("sysreset", "halt"):
         raise ValueError("ops.reset() unknown mode: {!r}".format(mode))
-    dp, ap, cm = _ensure(clkdiv)
+    dp, ap, cm = _ensure(clkdiv, under_reset=(mode == "halt"))
     if mode == "halt":
-        cm.reset_and_halt()
+        _reset_halt(cm)
     else:
         cm.sysreset()
         cm.resume()
