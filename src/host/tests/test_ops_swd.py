@@ -34,6 +34,8 @@ for _const, _val in (("DHCSR", 0xE000EDF0), ("DBGKEY", 0xA05F << 16),
                      ("C_MASKINTS", 1 << 3), ("S_HALT", 1 << 17),
                      ("S_RESET_ST", 1 << 25)):
     setattr(_swd_dap_stub, _const, _val)
+if not hasattr(_swd_dap_stub, "LinkError"):
+    _swd_dap_stub.LinkError = type("LinkError", (Exception,), {})
 
 # ops imports swd_pio directly for DEFAULT_CLKDIV (used in its entry-point
 # default args, evaluated at import), so the stub must carry that attribute; the

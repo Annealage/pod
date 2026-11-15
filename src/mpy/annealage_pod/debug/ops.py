@@ -183,6 +183,9 @@ def flm_algo_info():
     }
 
 
+_RESYNC_MS = 3000       # how long to retry a silent debug port before failing
+
+
 def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV):
     global _dp, _ap, _cm, _fpb, _dwt, _flm
     if _dp is not None and _dp.swd.clkdiv != clkdiv:
@@ -209,7 +212,19 @@ def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV):
         _cm = swd_dap.CortexM(_ap)
         _fpb = swd_dap.FPB(_ap)
         _dwt = swd_dap.DWT(_ap)
-    _dp.connect()
+    # The port can be silent for a short time after a flash algorithm's UnInit
+    # (ack=7); retry the connect through a line re-sync before giving up.
+    t0 = None
+    while True:
+        try:
+            _dp.connect()
+            break
+        except swd_dap.LinkError:
+            if t0 is None:
+                t0 = time.ticks_ms()
+            elif time.ticks_diff(time.ticks_ms(), t0) > _RESYNC_MS:
+                raise
+            time.sleep_ms(20)
     return _dp, _ap, _cm
 
 
@@ -237,7 +252,14 @@ def _flm_begin(flm_fl):
     # stops the core before the application's first instruction. The algorithm is
     # reloaded because the reset and any earlier resume let the DUT run its own
     # firmware over the load region.
-    flm_fl.cm.reset_and_halt()
+    try:
+        flm_fl.cm.reset_and_halt()
+    except swd_dap.LinkError as e:
+        # The previous algorithm's UnInit can leave the debug port silent for a
+        # short time (ack=7); re-sync the line and try once more.
+        diaglog.log("begin_relink", err=str(e).replace(" ", "_"))
+        flm_fl.ap.reconnect(timeout_ms=_RESYNC_MS)
+        flm_fl.cm.reset_and_halt()
     # Reading DHCSR clears the reset-status bit the catch left set, so a later
     # algorithm call reports only resets that happen during it.
     diaglog.log("flm_begin", dhcsr=diaglog.h(flm_fl.cm.read_dhcsr()))
