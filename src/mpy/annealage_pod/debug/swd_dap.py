@@ -412,6 +412,18 @@ class CortexM:
                 # leave vector catch armed off again
                 self.ap.write32(DEMCR, DEMCR_TRCENA)
                 return True
+        # Some parts clear the core debug state on a system reset (DHCSR reads
+        # with C_DEBUGEN clear), so the catch never fires and the core runs.
+        # Halt it where it is; the core is past reset, which is closer to the
+        # state the flash algorithm needs than a mid-application halt.
+        dhcsr = self.read_dhcsr()
+        diaglog.log("reset_catch_missed", dhcsr=diaglog.h(dhcsr))
+        self.ap.write32(DEMCR, DEMCR_TRCENA)
+        self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_HALT)
+        for _ in range(timeout):
+            if self.read_dhcsr() & S_HALT:
+                diaglog.log("halt_in_place")
+                return True
         raise TransferError("reset-and-halt failed (DHCSR=0x%08x)" % self.read_dhcsr())
 
     def sysreset(self):
