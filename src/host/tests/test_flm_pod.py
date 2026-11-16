@@ -225,11 +225,18 @@ def test_erase_sector_falls_back_to_8s_when_the_pack_declares_none():
     assert f._call.calls == [(_UNIFORM["pc_erase_sector"], 8000)]
 
 
-def test_program_page_uses_the_algorithms_program_timeout():
-    f = _flasher(dict(_UNIFORM, timeout_prog_ms=750))
+def test_program_page_uses_the_algorithms_program_timeout_above_the_floor():
+    f = _flasher(dict(_UNIFORM, timeout_prog_ms=5000))
     f._call = _RecordingCall()
     f.program_page(0x1000, b"\x00" * 16)
-    assert f._call.calls == [(_UNIFORM["pc_program_page"], 750)]
+    assert f._call.calls == [(_UNIFORM["pc_program_page"], 5000)]
+
+
+def test_program_page_raises_a_short_pack_timeout_to_the_floor():
+    f = _flasher(dict(_UNIFORM, timeout_prog_ms=100))
+    f._call = _RecordingCall()
+    f.program_page(0x1000, b"\x00" * 16)
+    assert f._call.calls == [(_UNIFORM["pc_program_page"], 1000)]
 
 
 def test_erase_all_scales_the_sector_timeout_by_sector_count_for_erasechip():

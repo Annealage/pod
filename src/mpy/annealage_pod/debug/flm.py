@@ -43,6 +43,9 @@ from .swd_dap import (S_HALT, S_RESET_ST, DHCSR, DBGKEY, C_DEBUGEN, C_HALT,
                       C_MASKINTS, LinkError)
 
 _RELINK_MS = 30000     # how long to wait for a debug port that dropped
+# Floor for a ProgramPage call. Packs often declare a nominal toProg (100 ms on
+# the i.MX RT QSPI algorithm) that a slow page can exceed on a healthy part.
+_MIN_CALL_MS = 1000
 
 
 class FLMError(Exception):
@@ -171,11 +174,19 @@ class FLMFlasher:
             if d & S_HALT:
                 break
             if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
-                diaglog.log("algo_timeout", pc=diaglog.h(pc), r0=diaglog.h(r0),
-                            dhcsr=diaglog.h(d), ms=timeout_ms)
                 cm.halt()
+                # Where the algorithm was stuck, for diagnosing a hang (for
+                # example a flash status poll that never completes).
+                try:
+                    at = diaglog.h(cm.read_core_reg(15))
+                    lr = diaglog.h(cm.read_core_reg(14))
+                except Exception:
+                    at = lr = "?"
+                diaglog.log("algo_timeout", pc=diaglog.h(pc), r0=diaglog.h(r0),
+                            dhcsr=diaglog.h(d), ms=timeout_ms, at=at, lr=lr)
                 self._lost = True
-                raise FLMError("algo call timed out at pc=0x%08x" % pc)
+                raise FLMError("algo call timed out at pc=0x%08x (stuck at %s)"
+                               % (pc, at))
         rc = cm.read_core_reg(0)
         diaglog.log("algo", pc=diaglog.h(pc), r0=diaglog.h(r0), r1=diaglog.h(r1),
                     rc=rc, rst_before=int(rst_before),
@@ -310,7 +321,7 @@ class FLMFlasher:
                  for i in range(0, len(data), 4)]
         self.ap.write_block32(a["begin_data"], words)
         r = self._call(a["pc_program_page"], addr, len(data), a["begin_data"],
-                       timeout_ms=a.get("timeout_prog_ms") or 8000)
+                       timeout_ms=max(a.get("timeout_prog_ms") or 0, _MIN_CALL_MS))
         if r:
             raise FLMError("ProgramPage(0x%08x) returned %d" % (addr, r))
 
