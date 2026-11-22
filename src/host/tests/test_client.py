@@ -1188,6 +1188,46 @@ class TestFlashVerify:
         assert "verify" not in res
 
 
+class TestStreamRegionPodFailure:
+    def test_a_reset_mid_send_returns_the_pods_failure_result(self):
+        # The pod closes the data socket when the flash fails part way. The
+        # caller gets the pod's result (with its error), not ConnectionResetError.
+        import socket
+        import struct
+        import threading
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        accepted = threading.Event()
+
+        def _serve():
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            # SO_LINGER 0: close with RST, like the pod dropping the stream.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+            conn.close()
+            accepted.set()
+
+        threading.Thread(target=_serve, daemon=True).start()
+        p = Pod(address="127.0.0.1", repl_port=PORT)
+        p._resolver = SimpleNamespace(endpoint=lambda port: ("127.0.0.1", port))
+
+        def _exec(cmd):
+            accepted.wait(5)
+            return "{'ok': False, 'err': 'FLMError(verify)', 'programmed': 4096}"
+
+        p.exec = _exec
+        try:
+            r = p._stream_region("CMD", b"\x00" * (8 * 1024 * 1024), 0, port)
+        finally:
+            srv.close()
+        assert r["ok"] is False
+        assert r["err"] == "FLMError(verify)"
+
+
 class TestFlashChunking:
     """<=64KB page-aligned sub-flashes (task #35): _flash_region_chunked splits a
     large region so no single flash op starves the pod loop, with boundaries on

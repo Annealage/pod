@@ -21,6 +21,11 @@ SWD_OK = 1      # ACK = 0b001, LSB-first on the wire
 SWD_WAIT = 2    # 0b010
 SWD_FAULT = 4   # 0b100
 
+# How many times a transfer answered with WAIT is re-issued before it fails. An
+# AP read of slow memory (a cold XIP read through the i.MX RT FlexSPI) can WAIT
+# for many transfers; a bus access that never completes still fails after this.
+_WAIT_RETRIES = 1000
+
 
 class SWDError(Exception):
     def __init__(self, msg, ack=None):
@@ -222,7 +227,7 @@ class SWDPio:
         if self.TRN_RW:
             self.read_bits(self.TRN_RW)
 
-    def read(self, apndp, addr, _retries=4):
+    def read(self, apndp, addr, _retries=_WAIT_RETRIES):
         # Retry on WAIT (ack=2), matching pico_debug's do/while(WAIT) loop.
         ack, val = SWD_FAULT, None
         for _ in range(_retries):
@@ -246,7 +251,7 @@ class SWDPio:
             return SWD_OK, ("PARITY", value)
         return SWD_OK, value
 
-    def write(self, apndp, addr, value, _retries=4):
+    def write(self, apndp, addr, value, _retries=_WAIT_RETRIES):
         ack = SWD_FAULT
         for _ in range(_retries):
             ack = self._write_once(apndp, addr, value)
@@ -317,19 +322,32 @@ class SWDPio:
         # 32-bit auto-increment and writes TAR; SELECT must be AP bank 0 with
         # DPBANKSEL=0 (so RDBUFF reads the AP result). Parity is clocked but not
         # checked (a bad read shows up as a verify mismatch); ACK is checked.
+        # A WAIT (ack=2) means the AP has not finished the bus read yet (slow
+        # memory, e.g. the first XIP read through the i.MX RT FlexSPI); the
+        # request is not accepted, so it is re-issued, up to _WAIT_RETRIES.
         sm = self.sm
         req_drw = self._request(1, 1, 0x0C)   # AP read, DRW (posted)
         req_rb = self._request(0, 1, 0x0C)    # DP read, RDBUFF
+        trn = self.TRN_RW
+        trn_ctl = ((trn - 1) << 1 | 1) if trn else 0
         out = []
         push = out.append
         for _ in range(count):
             # posted DRW read: discard return, latches current word, TAR += 4
-            sm.put(14)
-            sm.put(req_drw)
-            sm.put(5)
-            a = (sm.get() >> 29) & 7
-            if a != 1:
-                raise SWDError("DRW read ack=%d" % a, a)
+            n = 0
+            while True:
+                sm.put(14)
+                sm.put(req_drw)
+                sm.put(5)
+                a = (sm.get() >> 29) & 7
+                if a == 1:
+                    break
+                if trn:
+                    sm.put(trn_ctl)       # read->write turnaround
+                    sm.get()
+                n += 1
+                if a != 2 or n >= _WAIT_RETRIES:
+                    raise SWDError("DRW read ack=%d" % a, a)
             sm.put(63)                    # 32-bit input (data, discard)
             sm.get()
             sm.put(1)                     # 1-bit input (parity, discard)
@@ -337,12 +355,20 @@ class SWDPio:
             sm.put(3)                     # 2-bit input (read->write turnaround)
             sm.get()
             # RDBUFF read: yields the word the posted read latched
-            sm.put(14)
-            sm.put(req_rb)
-            sm.put(5)
-            a = (sm.get() >> 29) & 7
-            if a != 1:
-                raise SWDError("RDBUFF read ack=%d" % a, a)
+            n = 0
+            while True:
+                sm.put(14)
+                sm.put(req_rb)
+                sm.put(5)
+                a = (sm.get() >> 29) & 7
+                if a == 1:
+                    break
+                if trn:
+                    sm.put(trn_ctl)
+                    sm.get()
+                n += 1
+                if a != 2 or n >= _WAIT_RETRIES:
+                    raise SWDError("RDBUFF read ack=%d" % a, a)
             sm.put(63)                    # 32-bit input (data)
             push(sm.get() & 0xFFFFFFFF)
             sm.put(1)

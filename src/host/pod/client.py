@@ -707,6 +707,10 @@ class Pod(DebugBackend):
         # the initial quiet can be tens of seconds for a large image). Block for
         # the data phase rather than timing out mid-erase.
         sock.settimeout(None)
+        # The pod closes the socket when the flash fails part way; the reason
+        # is in its exec result, so a reset on send stops the send and the
+        # result is returned rather than the bare socket error.
+        send_err = None
         try:
             if hasattr(payload, "read"):
                 # file-like object
@@ -726,11 +730,15 @@ class Pod(DebugBackend):
                 sock.recv(1)   # status byte from the pod
             except OSError:
                 pass
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            send_err = exc
         finally:
             sock.close()
         worker.join()
         if "exc" in result:
             raise result["exc"]
+        if send_err is not None and not result.get("out"):
+            raise send_err
         return _last_dict(result.get("out", ""))
 
     # ── CMSIS flash algorithm ─────────────────────────────────────────────

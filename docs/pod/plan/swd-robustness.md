@@ -12,7 +12,8 @@ Cross-cutting plan. Source: the 2026-11 i.MX RT1052 (Seeed Arch Mix, pod-b) inci
 | Pulse, release, then a tight connect + halt loop recovers a dead board | `nrst_halt fails=2 dhcsr=0x02030003` | observed |
 | The first SWD access of a later 64 KB stream after the previous UnInit fails intermittently (ack=7, later WAIT) | streams 8 and 9 in several runs; the last full run did not hit it | intermittent, cause open |
 | A reset-halt by nRST before each piece makes multi-stream flashing reliable | 18/18 pieces, two images | observed |
-| Verify always fails on this part: FlexSPI is unmapped to SWD after UnInit and reset, and `Init(3)` does not map it | reads 0x40404040 / 0x00000040 | observed |
+| Verify failed on this part because the first XIP read through FlexSPI answers SWD WAIT for longer than the transport retried; the block read gave up on the first WAIT and the relink reset then unmapped the flash. With WAIT retried, the read-back verify works | 676,800-byte image, 11 streams, per-chunk read-back and final CRC verify OK, 0 relinks (2026-11-23) | fixed |
+| Before the algorithm's `Init` sets up the FlexSPI clock, any FlexSPI register or XIP access stalls the AHB-AP for good; only a reset (nRST) clears it | `write_dp 0x8: WAIT` after DAPABORT | observed |
 | An interrupted flash leaves a mixed old/new image that boots into a state with dead SWD | original incident | `[INFERENCE]`, likely |
 | App watchdog keeps counting while the core is halted between streams (WDBG=0 default) | theory from `mpy-usb2can`; no `algo_reset` record seen | unconfirmed |
 | SIO readback of SWDIO/SWCLK is not a useful indicator | swdio=0 on a live board | observed |
@@ -48,7 +49,7 @@ Extend the declared DUT block with an optional `debug` profile. Host resolves it
 - `reset_kind`: `por` | `debug_preserving` | `none` (no nRST wired). Default `debug_preserving`.
 - `nrst_pulse_ms` (default 50), `race_ms` (default 1000).
 - `stream_reset`: `sysreset` | `nrst`, the reset used at each stream start. Default `sysreset`; MIMXRT1052 `nrst`.
-- `verify`: `swd` | `algo` | `crc` | `none` (see W3). Default `swd`; MIMXRT1052 `none` until W3 lands.
+- `verify`: `swd` | `algo` | `crc` | `none` (see W3). Default `swd`, MIMXRT1052 included.
 - `watchdog`: optional list of `(addr, value, width)` writes run right after every halt (see W5).
 - `recovery_hint`: free text appended to rung-5 failures, e.g. "boot the ROM serial downloader (BOOT_MODE=01) and use blhost".
 
@@ -56,20 +57,20 @@ Built-in table: nRF52 family, RP2040/RP2350, MIMXRT10xx. Start with these three;
 
 `pod info` and `dut_identify` show the resolved profile and where each field came from.
 
-Gate: Arch Mix flashes with no CLI flags (`--no-verify` implied by the profile, with the result saying `verify: skipped (profile)`); canary unchanged.
+Gate: Arch Mix flashes and verifies with no CLI flags; canary unchanged.
 
-### W3. Verify that works where SWD reads cannot
+### W3. Verify that does not depend on SWD reads
 
-Order of preference per profile:
+The RT1052 read-back verify works since the WAIT retry fix, so this is no longer blocking. It stays as a speed improvement (a full-image read-back over SWD is slow) and for parts where flash is not readable over the AP.
 
-1. `algo`: the FLM's optional `Verify` entry point, called inside `Init(3)`/`UnInit(3)`. Check which packs ship it (the RT1052 QSPI algorithm first); the loader must record whether the symbol exists.
-2. `crc`: a small position-independent CRC32 routine uploaded to target RAM next to the algorithm, run inside an `Init(3)` bracket (so XIP is mapped by the algorithm), returning the CRC in R0. Host compares against its own CRC of the image. Works for any FLM that maps flash in Init.
+1. `algo`: the FLM's optional `Verify` entry point, called inside `Init(3)`/`UnInit(3)`. The RT1052 QSPI algorithm does not ship one; the loader must record whether the symbol exists.
+2. `crc`: a small position-independent CRC32 routine uploaded to target RAM next to the algorithm, run inside an `Init(3)` bracket, returning the CRC in R0. Host compares against its own CRC of the image.
 3. `swd`: the current read-back.
 4. `none`: skip, and say so in the result.
 
 `--no-verify` stays as an override. A verify that cannot run reports `verify: unavailable (<reason>)`, distinct from a mismatch.
 
-Gate: Arch Mix verifies a full image via `crc` (or `algo`), and a deliberate one-byte corruption is reported as a mismatch.
+Gate: a deliberate one-byte corruption is reported as a mismatch through each method.
 
 ### W4. Interrupt-safe flashing
 
