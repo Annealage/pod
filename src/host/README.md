@@ -77,9 +77,9 @@ pod dut open <label> [device] [--recover] [--log FILE] [--mount DIR] [--exec COD
                                       Ctrl-B) before connecting. Setup chained with --exec/--cp/
                                       --soft-reset runs on the DUT, not the pod
 pod dut exec <label> "<code>"         run MicroPython on the DUT once
-pod dut flash <label> <image> [--addr 0xADDR] [--target T] [--no-log]
+pod dut flash <label> <image> [--addr 0xADDR] [--target T] [--no-verify] [--no-log]
 pod dut erase <label> [--no-log]                   erase the entire DUT flash
-pod dut reset <label> [--mode sysreset|halt]
+pod dut reset <label> [--mode sysreset|halt|nrst] [--hold-ms N]
 pod dut halt <label>                  halt the DUT core over SWD (hold; no auto-resume)
 pod dut resume <label>                resume the DUT core over SWD
 pod dut reg <label> <reg> [value]     read a core register over SWD, or write it when value is given
@@ -236,13 +236,14 @@ filesystem, and the prior DUT contents are only read by the explicit
 The `pod-mcp` console script starts an MCP stdio server over the same library, so
 an agent drives the hardware loop with the same verbs:
 
-29 tools in the same three groups as the CLI.
+30 tools in the same three groups as the CLI.
 
 | Tool | Action |
 |---|---|
 | `pod_discover` | browse mDNS for live pods |
 | `pod_register` | register a pod under a label |
-| `pod_info` | registry info for a label, plus this process's open sessions |
+| `pod_info` | registry info for a label (including `notes` / `dut.notes`), plus this process's open sessions |
+| `pod_note` | append (or `replace`) a free-text note on a pod's registry entry: jumpers, fixtures, pins not to drive |
 | `pod_exec` | run MicroPython on the pod's own interpreter |
 | `pod_mount` | mount a host directory on a pod (one-shot; unmounts on return) |
 | `pod_open` | persistent session on the pod's socket REPL; returns the session id the `session_*` verbs take |
@@ -257,10 +258,10 @@ an agent drives the hardware loop with the same verbs:
 | `dut_reg` | read a core register over SWD, or write it when `value` is given (core must be halted) |
 | `dut_mem` | read DUT memory over SWD inline as hex or streamed to `out_path`, or write it when `data` is given (live MEM-AP; flash refused). An `out_path` read above 256 KiB (262144 bytes) runs as a background job: the call returns `{job, status: "running", bytes_written, ...}` and `dut_mem(label, job=<id>)` polls it (`running` / `done` / `failed`). SWD reads run at about 20 KiB/s, and the MCP client abandons a call after its request timeout (30 s by default), so larger reads cannot block the call |
 | `dut_gdb` | start a local GDB RSP server to the DUT and return its endpoint (supports DWT data watchpoints via gdb Z2/Z3/Z4 = write/read/access, plus FPB hardware breakpoints) |
-| `dut_flash` | flash a DUT image (streamed into pod RAM, no pod FS); refuses another caller's live USB/IP session unless `force`. Captures the pod's debug log to `log_file` (a failed flash adds `log_tail`); `capture_log=false` opts out |
-| `dut_erase` | erase the entire DUT flash; refuses another caller's live USB/IP session unless `force`. Same `log_file` / `log_tail` / `capture_log` as `dut_flash` |
+| `dut_flash` | flash a DUT image (streamed into pod RAM, no pod FS); refuses another caller's live USB/IP session unless `force`. `verify=false` skips the read-back compare for parts that cannot be read back after the algorithm's `UnInit`. Captures the pod's debug log to `log_file` (a failed flash adds `log_tail`); `capture_log=false` opts out |
+| `dut_erase` | erase the entire DUT flash; refuses another caller's live USB/IP session unless `force`. `clkdiv` sets the SWD clock divider (pod backend). Same `log_file` / `log_tail` / `capture_log` as `dut_flash` |
 | `dut_flm` | report the DUT's installed CMSIS flash algorithm, or resolve and install one (`device`/`pack`/`download`+`vendor`+`pack_name`/`force`) - the only way to fetch a pack from the vendor index; `dut_flash`/`dut_erase` only resolve from the local cache |
-| `dut_reset` | reset the DUT (`sysreset` / `halt`); refuses another caller's live USB/IP session unless `force` |
+| `dut_reset` | reset the DUT (`sysreset` / `halt` / `nrst`); `nrst` pulses the dedicated reset wire and takes `hold_ms` (1..5000 ms, default 50), `halt` reports how the core stopped in `halt`; refuses another caller's live USB/IP session unless `force` |
 | `dut_link` | `status` (pure read) lists exports and attached vhci ports; `up` attaches and returns the DUT tty; `down` detaches (this host's own ports only); `reprobe` re-seeds a stale export, refusing another host's live import unless `force` |
 | `bench_gpio` | read or drive a pod GPIO |
 | `bench_adc` | sample a pod ADC channel |
@@ -339,8 +340,12 @@ install-udev` and re-attach so it applies at enumeration.
 **DUT unresponsive / suspected wedged?** Then `reset_dut` (`pod dut reset <label>`):
 a SWD system reset re-inits the target's core *and* peripherals (including USB),
 so a DUT whose USB/serial hung (e.g. after a `soft_reset`) re-enumerates cleanly
-with no physical replug or power-cycle. Use `--mode halt` to catch the reset
-vector. Only resort to a physical power-cycle if the reset itself errors (SWD not
+with no physical replug or power-cycle. Use `--mode halt` to reset and halt (the
+result's `halt` field is `vector`, `nrst_race` or `in_place`; `in_place` means the
+part ignored the reset catch and was halted wherever it had got to). If SWD itself
+is unavailable, `--mode nrst` pulses the dedicated reset wire (`--hold-ms N` sets
+the low time, 1..5000, default 50). Only resort to a physical power-cycle if the
+reset itself errors (SWD not
 connected). Full recovery ladder + the ModemManager fix:
 `../../docs/pod/troubleshooting.md`; SWD debug stack: `../../docs/pod/debug-stack.md`.
 

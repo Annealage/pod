@@ -56,6 +56,12 @@ The package must be importable on the pod. Two ways:
   done
   ```
 
+  To syntax-check a pod module without a board, run `mpy-cross -o /dev/null
+  <file>`. `swd_pio.py` contains `@micropython.native` code and needs the
+  architecture flag: `mpy-cross -march=armv7emsp -o /dev/null
+  src/mpy/annealage_pod/debug/swd_pio.py` (without it: `SyntaxError: invalid
+  arch`).
+
 - Mounted (development): `mpremote connect <dev> mount src/mpy exec "..."` makes
   the repo package importable without copying. Re-mount after edits. Note the
   `resume` + PIO caveat below.
@@ -90,10 +96,11 @@ deliberate god-mode, not an oversight.
   Program from a pod-resident file in bounded chunks. Use when the image is
   already on the pod; otherwise prefer `flash_stream` (no filesystem).
   Every FLM operation (`flash_stream`, `flash_file`, `erase_all`) starts with a
-  reset-and-halt (reset vector catch) so the algorithm's `Init` runs on a core
+  reset-and-halt (reset vector catch; the fallbacks are under "Silent debug
+  port" below) so the algorithm's `Init` runs on a core
   fresh out of reset, before the DUT's application can arm a watchdog or touch
   peripherals. On success the DUT is reset and resumed. On a failure after flash
-  was touched, the core is left halted at the reset vector (the half-written
+  was touched, the core is left halted after a reset (the half-written
   image is not booted); `state` is `{halted, swd}`, where `swd` is `ok` or the
   error from the reset-and-halt attempt. `bytes` is the count actually
   programmed; `erase_start`/`erase_len` give the erased range (partial if
@@ -113,15 +120,46 @@ CMSIS-FLM flashing" below), validated on the nRF52840.
 - `dump_stream(addr, length, port=3334) -> {ok, addr, bytes, err}`
   Open a short-lived TCP sender on `port`; reads the target in bounded blocks
   and streams them to the host. The only path that returns target contents.
-- `reset(mode="sysreset") -> {ok, mode}` - `sysreset` resets and runs; `halt`
-  resets and catches the reset vector. Both go over SWD.
-- `reset(mode="nrst") -> {ok, mode, level}` - pulses the dedicated DUT reset wire
+- `reset(mode="sysreset") -> {ok, mode}` - `sysreset` resets and runs.
+- `reset(mode="halt") -> {ok, mode, halt}` - resets and halts the core. `halt` says
+  how: `vector` (the reset vector catch fired, core at its first instruction),
+  `nrst_race` (caught by the nRST pulse-and-race path, just after a reset) or
+  `in_place` (the part ignored the vector catch for 150 ms, so the core was halted
+  wherever it was, possibly mid-boot). `gdb_serve` returns the same `halt` value
+  (`None` when `reset_halt` is off).
+- Transfers answered with SWD WAIT are retried for up to 50 ms (a cold XIP read, a
+  busy flash). After a failed access, `connect` and `resync` write ABORT with
+  DAPABORT so a hung AP transaction does not stall the next access. A dead target
+  costs up to about 6 s in `flash_file`/`flash_stream`/`erase_all`/`reset(halt)`
+  (3 s of port retries plus up to three nRST pulse-and-race attempts, skipped if
+  nRST stays low after the first), before the call fails.
+- Silent debug port. When the port stops answering (a part that ran a bad image,
+  or reset its debug pins after the algorithm's `UnInit`), the FLM entry points
+  recover in steps. First the line is re-synced and reconnected for up to 3 s
+  (the "relink"; `begin_relink` in the diag log). If the port is still silent,
+  nRST is pulsed and the pod retries connect-and-halt in a tight loop from the
+  release instant (the "nRST race"), up to three attempts of 1 s each. The race
+  exists for parts whose reset input also holds the debug logic in reset while
+  it is low and drops any armed halt on release, so nothing can be armed
+  beforehand. A core caught this way reports `halt: "nrst_race"`, and the
+  following reset-and-halt in the same operation is skipped because a second
+  reset could lose the halt. The race needs the nRST wire; without it a dead
+  target fails after the full wait. Diag records: `nrst_halt`, `nrst_no_halt`,
+  `nrst_stuck_low`.
+- `reset(mode="nrst", hold_ms=None) -> {ok, mode, level, pins}` - pulses the dedicated DUT reset wire
   (pod GP13, `hardware-setup.md` section 5g) instead of going over SWD, so it
   needs no debug session and is the path to try when SWD itself is unavailable:
   target unpowered, wedged, or access-port locked. The pod drives the line
   open-drain, so the **DUT must supply the reset pull-up**; `level` is the line
   after release and a 0 means it stayed low (no DUT pull-up, or the DUT is
-  holding its own reset). Implemented in `annealage_pod.debug.nrst`, which also
+  holding its own reset). `pins` is `{nrst, swdio, swclk}`, the input level
+  (0/1) of each pin after the pulse; it is a coarse hint only (a live DUT can
+  read `swdio` 0), not a verdict on the SWD link. `hold_ms` is the low time, a
+  whole number of ms in 1..5000 (default 50); any other value, or `hold_ms` with
+  another mode, raises `ValueError` on the host and on the pod. From the host:
+  `pod dut reset <label> --mode nrst --hold-ms 200` or the `dut_reset` MCP tool's
+  `hold_ms`. A target whose reset input is a POR-style line can need a longer
+  hold than 50 ms. Implemented in `annealage_pod.debug.nrst`, which also
   exposes `park()` / `assert_reset()` / `release()` / `pulse()` for finer control.
 
   `nrst.park()` runs from `netboot.main()` at boot and is not optional: an
@@ -160,7 +198,8 @@ first thing to try is a **SWD system reset through the pod**: `ops.reset()` /
 `pod dut reset <label>` / the `dut_reset` MCP tool. SYSRESETREQ re-inits the core
 *and* peripherals (including the USB controller), so a target whose USB-CDC/REPL
 wedged re-enumerates cleanly with no physical replug or power-cycle. Use
-`mode="halt"` if you want to catch it at the reset vector instead of running.
+`mode="halt"` to reset and halt instead of running (the result's `halt` says
+whether the core is at the reset vector or was halted in place).
 Only fall back to a physical power-cycle if the reset itself errors (e.g. SWD not
 connected). Validated: an nRF52840 whose USB-CDC REPL hung after a `machine.soft_reset()`
 came straight back after `ops.reset(mode="sysreset")` (a soft reset only re-inits

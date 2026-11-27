@@ -246,6 +246,53 @@ class TestFlashReset:
         with pytest.raises(SystemExit):
             main()
 
+    def _backend(self, monkeypatch):
+        fake = MagicMock()
+        fake.flash_dut.return_value = {"ok": True}
+        fake.reset_dut.return_value = {"ok": True}
+        monkeypatch.setattr(cli, "_require_pod", lambda label: {"addr4": "10.0.0.1"})
+        monkeypatch.setattr(cli, "debug_backend", lambda entry: fake)
+        return fake
+
+    def test_flash_verifies_by_default(self, monkeypatch):
+        fake = self._backend(monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["pod", "dut", "flash", "lab", "fw.bin"])
+        assert main() == 0
+        assert fake.flash_dut.call_args.kwargs["verify"] is True
+
+    def test_flash_no_verify_skips_the_readback(self, monkeypatch):
+        fake = self._backend(monkeypatch)
+        monkeypatch.setattr(sys, "argv",
+                            ["pod", "dut", "flash", "lab", "fw.bin", "--no-verify"])
+        assert main() == 0
+        assert fake.flash_dut.call_args.kwargs["verify"] is False
+
+    def test_reset_hold_ms_reaches_the_backend(self, monkeypatch):
+        fake = self._backend(monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["pod", "dut", "reset", "lab",
+                                          "--mode", "nrst", "--hold-ms", "200"])
+        assert main() == 0
+        assert fake.reset_dut.call_args.kwargs["hold_ms"] == 200
+
+    def test_reset_without_hold_ms_leaves_the_default(self, monkeypatch):
+        fake = self._backend(monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["pod", "dut", "reset", "lab"])
+        assert main() == 0
+        assert fake.reset_dut.call_args.kwargs["hold_ms"] is None
+
+    def test_hold_ms_on_a_swd_reset_is_refused_with_a_message(
+            self, monkeypatch, capsys):
+        from pod.client import Pod
+        runner = MagicMock()
+        monkeypatch.setattr(cli, "_require_pod", lambda label: {"addr4": "10.0.0.1"})
+        monkeypatch.setattr(cli, "debug_backend",
+                            lambda entry: Pod(addr4="10.0.0.1", runner=runner))
+        monkeypatch.setattr(sys, "argv", ["pod", "dut", "reset", "lab",
+                                          "--mode", "halt", "--hold-ms", "200"])
+        assert main() == 1
+        assert "hold_ms" in capsys.readouterr().err
+        runner.assert_not_called()
+
 
 class TestReprobe:
     def test_reprobe_unknown_label_errors(self, monkeypatch):

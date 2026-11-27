@@ -766,7 +766,7 @@ class TestUsbipConflictGate:
         monkeypatch.setattr(_Pod, "ensure_flm_algo",
                             lambda self, **kw: {"installed": True})
 
-        def _fake_exec(code):
+        def _fake_exec(code, **kw):
             if "holders" in code and "evict" in code:
                 evicted.append(code)
                 return "ok\n"
@@ -1188,10 +1188,26 @@ class TestFlashVerify:
         assert "verify" not in res
 
 
-class TestStreamRegionPodFailure:
-    def test_a_reset_mid_send_returns_the_pods_failure_result(self):
-        # The pod closes the data socket when the flash fails part way. The
-        # caller gets the pod's result (with its error), not ConnectionResetError.
+def _loopback_resolver():
+    """A resolver that points every transport at 127.0.0.1."""
+    return SimpleNamespace(
+        endpoint=lambda port: ("127.0.0.1", port),
+        ampremote_target=lambda port: "socket://127.0.0.1:%d" % port)
+
+
+class TestStreamRegion:
+    """_stream_region runs the pod's receiver command in a worker and streams
+    the payload to the listener it opens. The pod closes that socket with a
+    reset when its command fails part way, so a send error is the symptom and
+    the pod's own result is the explanation."""
+
+    OK = "{'ok': True, 'programmed': 3}\n"
+    FAILED = "{'ok': False, 'err': 'FLMError(verify)', 'programmed': 4096}\n"
+
+    @staticmethod
+    def _listener(reset):
+        """A listener that accepts one connection and closes it, with an RST
+        when `reset`. Returns (server socket, port, event set once closed)."""
         import socket
         import struct
         import threading
@@ -1199,33 +1215,192 @@ class TestStreamRegionPodFailure:
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
-        port = srv.getsockname()[1]
-        accepted = threading.Event()
+        closed = threading.Event()
 
         def _serve():
             conn, _ = srv.accept()
-            conn.recv(4096)
-            # SO_LINGER 0: close with RST, like the pod dropping the stream.
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
-                            struct.pack("ii", 1, 0))
+            if reset:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                struct.pack("ii", 1, 0))
+            else:
+                # Take the whole gated payload (4 blocks), then send the
+                # pod's status byte.
+                want = 4 * 65536
+                while want > 0:
+                    chunk = conn.recv(min(want, 65536))
+                    if not chunk:
+                        break
+                    want -= len(chunk)
+                conn.sendall(b"\x00")
             conn.close()
-            accepted.set()
+            closed.set()
 
         threading.Thread(target=_serve, daemon=True).start()
-        p = Pod(address="127.0.0.1", repl_port=PORT)
-        p._resolver = SimpleNamespace(endpoint=lambda port: ("127.0.0.1", port))
+        return srv, srv.getsockname()[1], closed
 
-        def _exec(cmd):
-            accepted.wait(5)
-            return "{'ok': False, 'err': 'FLMError(verify)', 'programmed': 4096}"
+    @staticmethod
+    def _payload(gate):
+        """A file-like payload whose first read waits for `gate`, so the send
+        starts only once the listener has closed the connection."""
+        class _Gated:
+            blocks = 4
 
-        p.exec = _exec
+            def read(self, n):
+                gate.wait(5)
+                if not self.blocks:
+                    return b""
+                self.blocks -= 1
+                return b"\x00" * 65536
+        return _Gated()
+
+    def _pod(self, port, closed, stdout="", returncode=0, stderr=""):
+        """A pod whose exec ends (with the given outcome) once the listener has
+        closed the connection."""
+        def runner(argv, **kw):
+            closed.wait(5)
+            return SimpleNamespace(returncode=returncode, stdout=stdout,
+                                   stderr=stderr)
+
+        p = Pod(address="127.0.0.1", repl_port=PORT, runner=runner)
+        p._resolver = _loopback_resolver()
+        return p
+
+    def _stream(self, p, port, closed):
+        return p._stream_region("CMD", self._payload(closed), 0, port)
+
+    def test_a_reset_mid_send_returns_the_pods_failure_with_the_send_error(self):
+        srv, port, closed = self._listener(reset=True)
         try:
-            r = p._stream_region("CMD", b"\x00" * (8 * 1024 * 1024), 0, port)
+            r = self._stream(self._pod(port, closed, self.FAILED), port, closed)
         finally:
             srv.close()
         assert r["ok"] is False
         assert r["err"] == "FLMError(verify)"
+        assert "send_error" in r
+
+    @pytest.mark.parametrize("stdout", [
+        "",                              # the pod printed nothing
+        "Traceback (most recent call last):\n  boom\n",   # no result dict
+        "{'ok': True, 'programmed': 3}\n",   # success cannot follow a reset
+    ])
+    def test_a_reset_the_pod_does_not_explain_is_raised(self, stdout):
+        srv, port, closed = self._listener(reset=True)
+        try:
+            with pytest.raises(ConnectionError):
+                self._stream(self._pod(port, closed, stdout), port, closed)
+        finally:
+            srv.close()
+
+    def test_the_pods_own_exception_wins_over_the_reset(self):
+        srv, port, closed = self._listener(reset=True)
+        try:
+            p = self._pod(port, closed, returncode=1,
+                          stderr="Traceback (most recent call last):\nValueError: x")
+            with pytest.raises(PodExecError):
+                self._stream(p, port, closed)
+        finally:
+            srv.close()
+
+    def test_a_clean_stream_returns_the_pods_result(self):
+        import threading
+        srv, port, closed = self._listener(reset=False)
+        sending = threading.Event()
+        sending.set()
+        try:
+            r = self._stream(self._pod(port, closed, self.OK), port, sending)
+        finally:
+            srv.close()
+        assert r == {"ok": True, "programmed": 3}
+
+    def test_a_send_side_failure_still_waits_for_the_pod_command(self):
+        # The pod command holds the pod's single REPL slot until it ends, so
+        # the caller must not return (and start its next call) before then.
+        import threading
+        srv, port, closed = self._listener(reset=False)
+        finished = threading.Event()
+
+        def runner(argv, **kw):
+            closed.wait(5)
+            threading.Event().wait(0.1)
+            finished.set()
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        p = Pod(address="127.0.0.1", repl_port=PORT, runner=runner)
+        p._resolver = _loopback_resolver()
+
+        class _Unreadable:
+            def read(self, n):
+                raise OSError(110, "read timed out")
+
+        try:
+            with pytest.raises(OSError):
+                p._stream_region("CMD", _Unreadable(), 0, port)
+        finally:
+            srv.close()
+        assert finished.is_set()
+
+
+class TestStreamConnectWindow:
+    """The pod's receiver command can sit out the sticky SWD window before its
+    listener exists, so the connect poll outlasts the plain connect budget while
+    the command is still running."""
+
+    @staticmethod
+    def _unbound_port():
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def _pod(self, port, release, runner_result):
+        """A pod with nothing listening. The exec waits for `release`; sleep
+        advances a fake clock and releases the exec once it passes 12 s."""
+        import threading
+        now = [0.0]
+        gate = threading.Event()
+
+        def runner(argv, **kw):
+            gate.wait(5)
+            return runner_result
+
+        def sleep(seconds):
+            now[0] += seconds
+            if now[0] >= release:
+                gate.set()
+
+        p = Pod(address="127.0.0.1", repl_port=PORT, runner=runner,
+                clock=lambda: now[0], sleep=sleep)
+        p._resolver = _loopback_resolver()
+        return p, now
+
+    def test_polling_continues_past_the_plain_connect_budget(self):
+        from pod.target import STREAM_CONNECT_S
+        port = self._unbound_port()
+        p, now = self._pod(port, 12.0, SimpleNamespace(
+            returncode=0, stdout="{'ok': True}\n", stderr=""))
+        with pytest.raises(RuntimeError, match="could not connect to pod stream"):
+            p._stream_region("CMD", b"x", 1, port)
+        assert now[0] > STREAM_CONNECT_S
+
+    def test_a_pod_command_that_failed_is_named_in_the_error(self):
+        port = self._unbound_port()
+        p, _ = self._pod(port, 0.0, SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="Traceback (most recent call last):\nValueError: no algo"))
+        with pytest.raises(RuntimeError) as err:
+            p._stream_region("CMD", b"x", 1, port)
+        assert "ValueError: no algo" in str(err.value)
+
+    def test_read_dut_uses_the_same_window(self, tmp_path):
+        from pod.target import STREAM_CONNECT_S
+        port = self._unbound_port()
+        p, now = self._pod(port, 12.0, SimpleNamespace(
+            returncode=0, stdout="{'ok': True}\n", stderr=""))
+        with pytest.raises(RuntimeError, match="could not connect to pod dump"):
+            p.read_dut(0x1000, 16, str(tmp_path / "out.bin"), port=port)
+        assert now[0] > STREAM_CONNECT_S
 
 
 class TestFlashChunking:
@@ -1958,28 +2133,101 @@ class TestCallerIdentity:
 
 
 class TestExecWaitsOutStickyWindow:
-    def _pod(self, outputs, monkeypatch):
-        calls = []
-
-        def runner(argv, **kw):
-            calls.append(argv)
-            rc, err = outputs.pop(0)
-            return SimpleNamespace(returncode=rc, stdout="out", stderr=err)
-
-        monkeypatch.setattr("pod.client.time.sleep", lambda s: None)
-        return Pod(address=ADDRESS, repl_port=PORT, runner=runner), calls
+    """The pod refuses a guarded op for a few seconds after another caller used
+    the session. Guarded commands wait that out; arbitrary code never does,
+    because retrying would re-run any side effect that came before the refusal.
+    """
 
     STICKY = ("Exception: annealage-pod: SWD BUSY - used by a 1s ago, "
               "lease released; retry in 4s")
+    HELD = "Exception: annealage-pod: SWD BUSY - held by a 2s ago"
 
-    def test_sticky_refusal_is_retried(self, monkeypatch):
-        p, calls = self._pod([(1, self.STICKY), (0, "")], monkeypatch)
-        assert p.exec("x") == "out"
+    def _pod(self, outputs):
+        """A pod whose runner replays `outputs` ((returncode, stderr) pairs,
+        the last one repeating) against a fake clock that only sleep advances."""
+        calls = []
+        now = [0.0]
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            rc, err = outputs[min(len(calls), len(outputs)) - 1]
+            return SimpleNamespace(returncode=rc, stdout="out", stderr=err)
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        pod = Pod(address=ADDRESS, repl_port=PORT, runner=runner,
+                  clock=lambda: now[0], sleep=sleep)
+        return pod, calls, now
+
+    def test_a_guarded_op_waits_out_the_sticky_refusal(self):
+        p, calls, _ = self._pod([(1, self.STICKY), (0, "")])
+        assert p.resume_dut() == {"raw": "out"}
         assert len(calls) == 2
 
-    def test_held_lease_is_reported_at_once(self, monkeypatch):
-        held = "Exception: annealage-pod: SWD BUSY - held by a 2s ago"
-        p, calls = self._pod([(1, held), (0, "")], monkeypatch)
+    def test_a_held_lease_is_reported_at_once(self):
+        p, calls, _ = self._pod([(1, self.HELD), (0, "")])
         with pytest.raises(PodExecError):
-            p.exec("x")
+            p.resume_dut()
         assert len(calls) == 1
+
+    def test_a_window_that_never_ends_gives_up_after_the_sticky_budget(self):
+        from pod.client import SWD_STICKY_RETRY_S
+        p, calls, now = self._pod([(1, self.STICKY)])
+        with pytest.raises(PodExecError) as err:
+            p.resume_dut()
+        assert err.value.busy
+        assert SWD_STICKY_RETRY_S <= now[0] < SWD_STICKY_RETRY_S + 2
+
+    def test_arbitrary_code_is_never_retried(self):
+        p, calls, _ = self._pod([(1, self.STICKY), (0, "")])
+        with pytest.raises(PodExecError):
+            p.exec("x = 1; import annealage_pod.debug.ops as o; o.halt(caller='c')")
+        assert len(calls) == 1
+
+
+class TestResetDut:
+    """reset_dut builds the pod's ops.reset command from its arguments."""
+
+    @pytest.fixture
+    def pod(self, pod_fake, fake_runner, monkeypatch):
+        monkeypatch.setattr(pod_fake, "_gate_usbip", lambda force: None)
+        monkeypatch.setattr(pod_fake, "attached_ports", lambda: [])
+        fake_runner.return_value = MagicMock(
+            stdout="{'ok': True, 'mode': 'x'}\n", returncode=0, stderr="")
+        return pod_fake
+
+    @staticmethod
+    def _code(fake_runner):
+        return fake_runner.call_args[0][0][-1]
+
+    def test_the_default_reset_carries_no_hold_ms(self, pod, fake_runner):
+        # A pod running firmware from before hold_ms existed rejects the
+        # keyword, so it is only sent when the caller asked for it.
+        pod.reset_dut("sysreset")
+        assert "hold_ms" not in self._code(fake_runner)
+
+    def test_an_nrst_hold_reaches_the_pod(self, pod, fake_runner):
+        pod.reset_dut("nrst", hold_ms=200)
+        code = self._code(fake_runner)
+        assert "o.reset('nrst'" in code
+        assert "hold_ms=200" in code
+
+    def test_an_nrst_reset_without_hold_uses_the_pods_default(self, pod, fake_runner):
+        pod.reset_dut("nrst")
+        assert "hold_ms" not in self._code(fake_runner)
+
+    @pytest.mark.parametrize("mode, hold_ms", [
+        ("sysreset", 100),     # only nrst holds a line
+        ("halt", 100),
+        ("nrst", 0),
+        ("nrst", -5),
+        ("nrst", 5001),
+        ("nrst", True),
+        ("nrst", 1.5),
+    ])
+    def test_a_hold_ms_that_cannot_take_effect_is_refused_before_the_pod(
+            self, pod, fake_runner, mode, hold_ms):
+        with pytest.raises(ValueError, match="hold_ms"):
+            pod.reset_dut(mode, hold_ms=hold_ms)
+        fake_runner.assert_not_called()

@@ -105,8 +105,8 @@ Cross-cutting plans (standalone docs in this dir, not a single numbered phase):
   pod-side holder record on a control port, an anti-bump gate, and an SWD
   re-entrancy guard). The layer beneath `bench-lease.md`.
 - `mcp-surface.md` - reorganising the 40-tool MCP surface into three subject-first
-  namespaces (`pod_` / `dut_` / `bench_`) at 27 tools (28 as of `dut_flm`,
-  2026-09-04), with the persistent DUT session as the default path and the
+  namespaces (`pod_` / `dut_` / `bench_`) at 27 tools (30 now, after `dut_flm`,
+  `pod_log` and `pod_note`), with the persistent DUT session as the default path and the
   one-shot named as such. A single pre-announcement cutover with no aliases;
   the CLI nests onto the same taxonomy in the same pass.
 - `local-bench.md` - per-channel routes in the registry (debug / uart / usb /

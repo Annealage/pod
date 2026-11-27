@@ -4,9 +4,9 @@ Exposes pod control as MCP tools so an agent can drive the hardware
 iteration loop: discover -> dut_flash -> dut_reset -> observe (dut_exec,
 dut_open) -> repeat.
 
-29 tools across three namespaces:
+30 tools across three namespaces:
   pod_    the pod as a managed device: pod_discover, pod_register, pod_info,
-          pod_exec, pod_mount, pod_open, pod_log
+          pod_exec, pod_mount, pod_open, pod_log, pod_note
   dut_    the device under test, reached by any route: dut_open,
           session_send, session_read, session_close, dut_exec (its REPL);
           dut_identify, dut_halt, dut_resume, dut_reg, dut_mem, dut_gdb (its
@@ -34,7 +34,7 @@ from pod.registry import (get_pod, update_pod, reconcile_dut,
 from pod.client import (Pod, PodExecError, PodConflictError, LocalBenchError,
                         DEFAULT_SWD_CLKDIV)
 from pod import locks, uart
-from pod.backend import debug_backend
+from pod.backend import MAX_HOLD_MS, debug_backend
 from pod.routes import dut_direct_tty, instruments_pod, is_local_bench, route
 from pod.target import PodUnreachable
 from pod import enroll
@@ -137,6 +137,18 @@ def handle_pod_register(label: str, match: str = None,
     entry = enroll.register_discovered(label, match=match, timeout=timeout,
                                        probe=True, force=True)
     return {"label": label, **entry}
+
+
+def handle_pod_note(label: str, text: str, replace: bool = False) -> dict:
+    """Add free-text `text` to the registry `notes` of `label`.
+
+    Appends on a new line unless `replace`. Returns the resulting notes.
+    """
+    entry = _entry_for(label)
+    old = entry.get("notes")
+    notes = text if replace or not old else f"{old}\n{text}"
+    update_pod(label, notes=notes)
+    return {"label": label, "notes": notes}
 
 
 def _open_sessions(label: str) -> list:
@@ -985,14 +997,17 @@ def handle_dut_flm(label: str, device: str = None, pack: str = None,
 def handle_dut_reset(label: str, mode: str = "sysreset",
                      keep_attached: bool = False, force: bool = False,
                      hold_ms: int | None = None) -> dict:
-    """Reset the DUT via the pod ('sysreset' to run, 'halt' to catch reset,
+    """Reset the DUT via the pod ('sysreset' to run, 'halt' to reset and halt,
     'nrst' to pulse the dedicated reset wire instead of going over SWD).
 
     Also the first recovery step for an unresponsive/wedged DUT: a SWD system
     reset re-inits the core and peripherals (incl. USB), so a hung target
     re-enumerates cleanly without a physical power-cycle. 'nrst' needs only the
     reset wire, no working SWD session, so it is the path to try when SWD
-    itself is unavailable.
+    itself is unavailable. hold_ms (nrst only) is how long the line is held low;
+    the result carries `level` and `pins`. 'halt' results carry `halt`: how the
+    core stopped ('vector', 'nrst_race', or 'in_place' when the reset catch was
+    missed and the core is not at the start of the boot).
 
     Detaches a live USB/IP session first; refuses when another caller holds
     it, naming them, unless force=True bumps it (the result then carries
@@ -1278,7 +1293,12 @@ def build_server():
             "'string descriptor 0 read error: -19'. Call "
             "dut_link(action=\"reprobe\") to refresh it (dut_link(action="
             "\"up\") / dut_exec auto-reprobe only on an EMPTY export, not a "
-            "stale-but-present one). See docs/pod/troubleshooting.md."
+            "stale-but-present one). See docs/pod/troubleshooting.md.\n"
+            "3. BENCH NOTES: pod_info returns `notes` (and `dut.notes`) "
+            "recording physical state the software cannot see (jumpers, "
+            "attached fixtures, pins not to drive). Read them before using "
+            "pins or flashing a DUT, and record any wiring change you make "
+            "with pod_note."
         ),
     )
 
@@ -1329,7 +1349,11 @@ def build_server():
                     "(hostname, addr6 IPv6 list, addr4), identity fingerprint, "
                     "ports, and declared DUT block - plus every session open "
                     "in this process (`sessions`, process-wide, not scoped to "
-                    "`label`)."),
+                    "`label`). Also returns `notes` and `dut.notes`: "
+                    "free-text from earlier agents and the user about this "
+                    "bench (fitted jumpers, attached fixtures, pins not to "
+                    "drive, flash/erase etiquette). READ THEM before "
+                    "driving pins or flashing. Add to them with pod_note."),
                 inputSchema={
                     "type": "object",
                     "additionalProperties": False,
@@ -1337,6 +1361,27 @@ def build_server():
                         "label": {"type": "string", "description": "Pod label."}
                     },
                     "required": ["label"],
+                },
+            ),
+            Tool(
+                name="pod_note",
+                description=(
+                    "Add a free-text note to a pod's registry entry, shown as "
+                    "`notes` by pod_info. Use it to tell other agents about "
+                    "physical state the software cannot see: jumpers fitted, "
+                    "fixtures or transceivers attached, pins not to drive, "
+                    "flash/erase cautions. Keep it brief and dated. Appends "
+                    "on a new line unless `replace` is true."),
+                inputSchema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "label": {"type": "string", "description": "Pod label."},
+                        "text": {"type": "string", "description": "Note text."},
+                        "replace": {"type": "boolean", "default": False,
+                                    "description": "Overwrite existing notes instead of appending."},
+                    },
+                    "required": ["label", "text"],
                 },
             ),
             Tool(
@@ -1901,10 +1946,6 @@ def build_server():
                             "type": "string",
                             "description": "CMSIS device name (e.g. 'nRF52840_xxAA') to resolve the flash algorithm for, overriding the registry's declared target_family (optional).",
                         },
-                        "hold_ms": {
-                            "type": "integer",
-                            "description": "mode nrst only: ms to hold nRST low (default 50). The result lists the nRST/SWDIO/SWCLK pin levels.",
-                        },
                         "keep_attached": {
                             "type": "boolean",
                             "description": "Do not detach a live USB/IP session first (risks a forwarder wedge).",
@@ -1953,6 +1994,11 @@ def build_server():
                     "additionalProperties": False,
                     "properties": {
                         "label": {"type": "string", "description": "Pod label."},
+                        "clkdiv": {
+                            "type": "integer",
+                            "description": "SWD clock divider for the erase (default %d; larger is slower). Pod backend only." % DEFAULT_SWD_CLKDIV,
+                            "default": DEFAULT_SWD_CLKDIV,
+                        },
                         "keep_attached": {
                             "type": "boolean",
                             "description": "Do not detach a live USB/IP session first (risks a forwarder wedge).",
@@ -1982,11 +2028,20 @@ def build_server():
                     "AND peripherals (incl. USB), so a target whose USB-CDC/REPL "
                     "wedged re-enumerates cleanly - no physical replug/power-cycle "
                     "needed. Use mode 'sysreset' to reset and run, 'halt' to reset "
-                    "and catch the reset vector for debugging. Use 'nrst' to pulse "
+                    "and halt for debugging: the result's `halt` field says how "
+                    "the core stopped ('vector' = at the first instruction, "
+                    "'nrst_race' = caught just after an nRST reset, 'in_place' = "
+                    "the part ignored the reset catch and was halted wherever "
+                    "it had got to, so it is NOT at the start of the boot). Use "
+                    "'nrst' to pulse "
                     "the dedicated DUT reset wire instead of going over SWD - it "
                     "needs that wire but no working SWD session, so it is the path "
                     "to try when SWD itself is unavailable (target unpowered, "
-                    "wedged, or access-port locked). Only fall back to a physical "
+                    "wedged, or access-port locked); hold_ms sets how long the "
+                    "line is held low, and the result's `level` (0 = the line did "
+                    "not come back up) and `pins` (nRST, SWDIO, SWCLK levels "
+                    "after the pulse) show what the DUT did with it. Only fall "
+                    "back to a physical "
                     "power-cycle if the reset itself reports an error. Refuses "
                     "when another caller holds the USB/IP session it would "
                     "detach, naming them, unless force=true bumps it."),
@@ -2011,6 +2066,12 @@ def build_server():
                             "type": "boolean",
                             "description": "Bump another caller's USB/IP session instead of refusing.",
                             "default": False,
+                        },
+                        "hold_ms": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_HOLD_MS,
+                            "description": "mode nrst only: ms to hold nRST low (default 50). Rejected for the other modes.",
                         },
                     },
                     "required": ["label"],
@@ -2322,6 +2383,10 @@ def build_server():
             elif name == "pod_info":
                 result = await asyncio.to_thread(
                     handle_pod_info, arguments["label"])
+            elif name == "pod_note":
+                result = await asyncio.to_thread(
+                    handle_pod_note, arguments["label"], arguments["text"],
+                    arguments.get("replace", False))
             elif name == "pod_exec":
                 result = await asyncio.to_thread(
                     handle_pod_exec, arguments["label"], arguments["code"])

@@ -16,7 +16,8 @@ import time
 from typing import Callable, Optional
 
 from pod import cmsis_pack, locks
-from pod.backend import DebugBackend, check_write_protect
+from pod.backend import (DEFAULT_HOLD_MS, DebugBackend, check_hold_ms,
+                         check_write_protect)
 
 REG_NAMES = ("r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10",
              "r11", "r12", "sp", "lr", "pc", "xpsr", "msp", "psp")
@@ -190,11 +191,13 @@ class PyocdBackend(DebugBackend):
                   force: bool = False, hold_ms: int | None = None) -> dict:
         if mode not in ("sysreset", "halt", "nrst"):
             raise ValueError("reset mode %r unknown (sysreset, halt, nrst)" % mode)
+        hold_ms = check_hold_ms(mode, hold_ms)
         try:
             with self._session(force, keep="hold" if mode == "halt" else "release") as s:
                 if mode == "nrst":
                     s.session.probe.assert_reset(True)
-                    time.sleep(0.05)
+                    time.sleep((DEFAULT_HOLD_MS if hold_ms is None
+                                else hold_ms) / 1000)
                     s.session.probe.assert_reset(False)
                 elif mode == "halt":
                     s.target.reset_and_halt()

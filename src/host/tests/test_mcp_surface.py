@@ -1,5 +1,5 @@
 """Locks down the MCP/CLI surface contract (docs/pod/plan/mcp-surface.md):
-exactly 29 namespaced MCP tools with one dispatch branch each, the
+exactly 30 namespaced MCP tools with one dispatch branch each, the
 multiplexed tools (dut_reg, dut_mem, dut_link, bench_device) routing on
 their read/write/action/bus arguments, and the CLI's nested `pod dut <verb>`
 / `pod bench <verb>` tree, with nothing outside that contract reachable on
@@ -69,7 +69,7 @@ def _dispatch_branch_names():
 
 EXPECTED_TOOLS = {
     "pod_discover", "pod_register", "pod_info", "pod_exec", "pod_mount", "pod_open",
-    "pod_log",
+    "pod_log", "pod_note",
     "dut_open", "session_send", "session_read", "session_close",
     "dut_exec", "dut_identify", "dut_halt", "dut_resume", "dut_reg", "dut_mem",
     "dut_gdb", "dut_flash", "dut_erase", "dut_flm", "dut_reset", "dut_link",
@@ -92,15 +92,15 @@ REMOVED_TOOLS = {
 
 
 class TestMcpToolListExact:
-    """The tool list is exactly the 29 named tools, no more and no fewer."""
+    """The tool list is exactly the 30 named tools, no more and no fewer."""
 
     def test_tool_list_has_no_duplicates(self):
         names = _tool_list_names()
         assert len(names) == len(set(names))
 
-    def test_tool_list_is_exactly_the_29_named_tools(self):
+    def test_tool_list_is_exactly_the_30_named_tools(self):
         assert set(_tool_list_names()) == EXPECTED_TOOLS
-        assert len(_tool_list_names()) == 29
+        assert len(_tool_list_names()) == 30
 
 
 class TestMcpDispatchParity:
@@ -718,7 +718,7 @@ class TestDutOpenRecover:
 
 
 class TestHandlerNamesMirrorTools:
-    """Every public handle_* function is one of the 29 tools and every tool has
+    """Every public handle_* function is one of the 30 tools and every tool has
     one, so the importable Python API and the MCP surface name the same set of
     operations. Helpers that are not tools are private."""
 
@@ -824,6 +824,99 @@ class TestSchemaDeclarations:
         result = asyncio.run(handler(req)).root
         assert result.isError
         assert "mode" in result.content[0].text
+
+
+# ── what a tool advertises is what its handler takes ───────────────────────
+
+
+def _listed_tools():
+    import asyncio
+    import mcp.types as t
+    srv = m.build_server()
+    req = t.ListToolsRequest(method="tools/list")
+    return {tool.name: tool.inputSchema
+            for tool in asyncio.run(
+                srv.request_handlers[t.ListToolsRequest](req)).root.tools}
+
+
+def _sample(prop):
+    """A schema-valid value for one property, different from its default so a
+    handler that never receives it cannot pass by coincidence."""
+    default = prop.get("default")
+    if "enum" in prop:
+        others = [v for v in prop["enum"] if v != default]
+        return (others or prop["enum"])[0]
+    kind = prop["type"][0] if isinstance(prop["type"], list) else prop["type"]
+    if kind == "boolean":
+        return not default
+    if kind == "integer":
+        if "minimum" in prop:
+            return prop["minimum"]
+        return default + 1 if isinstance(default, int) else 7
+    if kind == "number":
+        return (default or 0) + 1.5
+    if kind == "array":
+        items = prop.get("items", {}).get("type")
+        return {"integer": [1], "string": ["a"]}.get(items, [["a", "b"]])
+    return "sample"
+
+
+class TestSchemaMatchesHandlerArguments:
+    """A tool schema and its handler drift apart silently: a property the
+    dispatcher never forwards is accepted and ignored, and a handler argument
+    the schema omits can never be set by an agent."""
+
+    @pytest.fixture(scope="class")
+    def schemas(self):
+        return _listed_tools()
+
+    @staticmethod
+    def _call(name, arguments):
+        import asyncio
+        import mcp.types as t
+        srv = m.build_server()
+        req = t.CallToolRequest(
+            method="tools/call",
+            params=t.CallToolRequestParams(name=name, arguments=arguments))
+        return asyncio.run(srv.request_handlers[t.CallToolRequest](req)).root
+
+    @pytest.mark.parametrize("tool", _tool_list_names())
+    def test_every_handler_argument_is_advertised(self, tool, schemas):
+        handler = getattr(m, "handle_" + tool)
+        unadvertised = set(inspect.signature(handler).parameters) \
+            - set(schemas[tool]["properties"])
+        assert unadvertised == set()
+
+    @pytest.mark.parametrize("tool", _tool_list_names())
+    def test_every_advertised_property_reaches_the_handler(
+            self, tool, schemas, monkeypatch):
+        from unittest.mock import create_autospec
+        real = getattr(m, "handle_" + tool)
+        spy = create_autospec(real, return_value={"ok": True})
+        monkeypatch.setattr(m, "handle_" + tool, spy)
+        schema = schemas[tool]
+        props = schema["properties"]
+        required = {p: _sample(props[p]) for p in schema.get("required", [])}
+        # bench_device takes i2c-only and spi-only properties under different
+        # `bus` values; every other tool takes any property alongside its
+        # required ones.
+        bases = ({}, {"bus": "i2c"}, {"bus": "spi"}) if "bus" in props else ({},)
+        not_forwarded = []
+        for prop in props:
+            value = required.get(prop, _sample(props[prop]))
+            for base in bases:
+                spy.reset_mock()
+                result = self._call(tool, {**required, **base, prop: value})
+                if result.isError or not spy.called:
+                    continue
+                bound = inspect.signature(real).bind(
+                    *spy.call_args.args, **spy.call_args.kwargs).arguments
+                if bound.get(prop) != value:
+                    not_forwarded.append(prop)
+                break
+            else:
+                not_forwarded.append(prop)
+        assert not_forwarded == []
 
 
 # ── dut_exec takes the cheapest route to the DUT ───────────────────────────

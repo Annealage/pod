@@ -30,7 +30,8 @@ fresh halt cause.
 
 import socket
 import struct
-import time
+
+from pod.target import connect_stream
 
 
 # ── binary protocol constants (FROZEN CONTRACT §2) ───────────────────────────
@@ -532,13 +533,15 @@ class GdbServer:
 
     def __init__(self, pod_addr=None, pod_port=3335, listen_host="127.0.0.1",
                  listen_port=0, resume_window_ms=200, link=None,
-                 connect_timeout=10.0, resolver=None):
+                 connect_timeout=10.0, resolver=None, alive=None):
         """Construct a GdbServer.
 
         link may be injected (for tests / reuse); otherwise the pod socket is
-        opened lazily by connect_pod() with the same poll-with-backoff as
-        flash_dut while the REPL-started gdb_serve comes up. A resolver (from the
-        Pod) supplies the connect endpoint so the gdb path shares the same
+        opened lazily by connect_pod() with the same poll-connect as flash_dut
+        while the REPL-started gdb_serve comes up, for up to connect_timeout
+        seconds. alive(), if given, reports whether that REPL command is still
+        running; polling stops once it is not. A resolver (from the Pod)
+        supplies the connect endpoint so the gdb path shares the same
         IPv6-first/identity-checked target as every other transport; pod_addr is
         the back-compat fallback when no resolver is given.
         """
@@ -549,6 +552,7 @@ class GdbServer:
         self.listen_port = listen_port
         self.resume_window_ms = resume_window_ms
         self.connect_timeout = connect_timeout
+        self._alive = alive
         self.link = link
 
         self.no_ack = False
@@ -580,13 +584,8 @@ class GdbServer:
         endpoint = (self._resolver.endpoint(self.pod_port)
                     if self._resolver is not None
                     else (self.pod_addr, self.pod_port))
-        sock = None
-        for _ in range(100):
-            try:
-                sock = socket.create_connection(endpoint, timeout=5)
-                break
-            except OSError:
-                time.sleep(0.1)
+        sock = connect_stream(lambda: endpoint, alive=self._alive,
+                              budget=self.connect_timeout)
         if sock is None:
             raise RuntimeError(
                 "could not connect to pod debug port %d" % self.pod_port)
@@ -944,7 +943,8 @@ class GdbServer:
     def _reset_target(self, mode):
         """Reset the DUT through the debugger and refresh run state (§reset).
 
-        mode 0 = sysreset + run; mode 1 = reset & halt at the vector. Clears the
+        mode 0 = sysreset + run; mode 1 = reset & halt (at the vector when the
+        part honours the reset catch, else wherever it was). Clears the
         breakpoint-realisation caches' staleness by invalidating the per-stop
         register/memory caches so the next read reflects the post-reset core.
         """

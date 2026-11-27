@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 class PodUnreachable(Exception):
@@ -94,6 +95,33 @@ def _tcp_reachable(host, port, timeout):
         return False
     s.close()
     return True
+
+
+# How long a data-socket connect keeps polling for a listener that a REPL
+# command is still starting.
+STREAM_CONNECT_S = 10.0
+
+
+def connect_stream(endpoint, *, alive=None, budget=STREAM_CONNECT_S,
+                   interval=0.1, timeout=5, clock=time.monotonic,
+                   sleep=time.sleep):
+    """Poll-connect to a pod data socket that a REPL command is bringing up.
+
+    endpoint() returns the (host, port) to try and is called again for every
+    attempt. alive(), if given, reports whether that command is still running:
+    once it has finished no listener will appear, so polling stops. Polling
+    also stops when `budget` seconds have passed. Returns the connected socket,
+    or None when it gave up.
+    """
+    deadline = clock() + budget
+    while True:
+        try:
+            return socket.create_connection(endpoint(), timeout=timeout)
+        except OSError:
+            pass
+        if (alive is not None and not alive()) or clock() >= deadline:
+            return None
+        sleep(interval)
 
 
 class TargetResolver:

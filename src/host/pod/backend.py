@@ -78,6 +78,34 @@ def check_write_protect(addr: int, nbytes: int, protect) -> Optional[dict]:
     return None
 
 
+# Longest nRST hold accepted. The pod blocks for the whole hold, so a typo
+# would otherwise freeze its single REPL for the duration.
+MAX_HOLD_MS = 5000
+
+# How long nRST is held low when the caller gives no hold_ms.
+DEFAULT_HOLD_MS = 50
+
+
+def check_hold_ms(mode: str, hold_ms) -> Optional[int]:
+    """Validate the hold_ms argument of reset_dut; return it for use.
+
+    hold_ms is how long nRST is held low, so it applies to mode 'nrst' only and
+    must be a whole number of milliseconds in 1..MAX_HOLD_MS. None means the
+    default hold. Raises ValueError otherwise, rather than ignoring a value the
+    caller expected to take effect.
+    """
+    if hold_ms is None:
+        return None
+    if mode != "nrst":
+        raise ValueError("hold_ms applies to mode 'nrst' only (got mode %r)"
+                         % mode)
+    if isinstance(hold_ms, bool) or not isinstance(hold_ms, int) \
+            or not 1 <= hold_ms <= MAX_HOLD_MS:
+        raise ValueError("hold_ms must be an integer 1..%d (got %r)"
+                         % (MAX_HOLD_MS, hold_ms))
+    return hold_ms
+
+
 def debug_backend(entry: dict) -> DebugBackend:
     """The debug backend for an entry, chosen by its ``debug`` route."""
     via = route(entry, "debug")["via"]

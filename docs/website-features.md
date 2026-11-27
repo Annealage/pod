@@ -206,14 +206,16 @@ should be replaced. An agent adds it with, for example:
 claude mcp add pod -- pod-mcp
 ```
 
-The server wraps the `pod` client and exposes **28 tools** in three subject-first groups,
+The server wraps the `pod` client and exposes **30 tools** in three subject-first groups,
 named so that a tool and its CLI invocation are derivable from each other (`dut_flash` is
 `pod dut flash`, `bench_la` is `pod bench la`):
 
 - **`pod_` - the pod as a managed device:** `pod_discover`, `pod_register`, `pod_info`,
+  `pod_note` (free-text bench notes on the registry entry, shown by `pod_info`),
   `pod_exec` (run code on the pod's own interpreter), `pod_mount` (one-shot; unmounts on
   return), `pod_open` (persistent session on the pod's socket REPL; holds the pod's single
-  REPL slot for its lifetime, excluding every other agent).
+  REPL slot for its lifetime, excluding every other agent), `pod_log` (tail the pod's debug
+  log).
 - **`dut_` session - the DUT's own REPL:** `dut_open` (persistent, auto-reconnecting session
   on the DUT's CDC tty; brings the USB/IP link up itself when given no device; `recover=true`
   un-sticks a DUT latched in raw mode first) returns a session id, which
@@ -271,7 +273,7 @@ The real command names and ports (the current page invents `annealage-pod flash`
 5. **Drive the DUT:** `pod dut flash <label> firmware.bin`, `pod dut reset <label>`,
    `pod dut gdb <label>` (prints a `target extended-remote host:port` for your gdb),
    `pod bench la <label> --pins 16-19 --out cap.vcd`, `pod open <label>` (live streaming REPL).
-6. **For an agent:** `claude mcp add pod -- pod-mcp`, then the 28 tools above are
+6. **For an agent:** `claude mcp add pod -- pod-mcp`, then the 30 tools above are
    available over Wi-Fi.
 
 Ports in use: socket REPL `8266`, USB/IP `3240`, GDB/DAP RPC `3335`, flash-in `3333`,

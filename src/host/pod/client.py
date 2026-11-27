@@ -26,9 +26,9 @@ from typing import Callable, List, Optional
 
 from pod import uart as _uart
 from pod import podlog as _podlog
-from pod.backend import DebugBackend, check_write_protect
+from pod.backend import DebugBackend, check_hold_ms, check_write_protect
 from pod.routes import is_local_bench
-from pod.target import TargetResolver
+from pod.target import STREAM_CONNECT_S, TargetResolver, connect_stream
 
 
 # Default SWD clock divisor the host asks the pod to run at. Mirrors the pod's
@@ -126,9 +126,13 @@ REFUSED_MARKERS = ("connection reset by peer", "connection refused")
 # rather than falling into the generic "exception on the pod" bucket.
 SWD_BUSY_MARKERS = ("annealage-pod: swd busy",)
 
-# How long exec() waits out the pod's sticky SWD window (another caller used
-# the session moments ago) before reporting it busy.
+# How long exec(retry_sticky=True) waits out the pod's sticky SWD window
+# (another caller used the session moments ago) before reporting it busy.
 SWD_STICKY_RETRY_S = 8.0
+
+# How long a data-socket connect polls for a listener whose pod command is a
+# guarded op: that command may itself wait out the sticky window first.
+_GUARDED_CONNECT_S = SWD_STICKY_RETRY_S + STREAM_CONNECT_S
 
 
 def _classify_exec_failure(stderr, stdout):
@@ -289,6 +293,8 @@ class Pod(DebugBackend):
         addr4: Optional[str] = None,
         fingerprint: Optional[str] = None,
         resolver: Optional[TargetResolver] = None,
+        clock: Optional[Callable[[], float]] = None,
+        sleep: Optional[Callable[[float], None]] = None,
     ):
         """Create a Pod client.
 
@@ -307,9 +313,15 @@ class Pod(DebugBackend):
                     Defaults to subprocess.run. Inject a fake for testing.
             hostname/addr6/addr4/fingerprint: the registry handles.
             resolver: inject a pre-built TargetResolver (tests / reuse).
+            clock/sleep: monotonic-seconds and sleep callables used to pace the
+                sticky-window retry and the data-socket connect poll. Inject
+                fakes for testing.
         """
         self.repl_port = repl_port
         self._runner = runner if runner is not None else _subprocess.run
+        # Looked up at call time, so a patched time.sleep still applies.
+        self._now = clock if clock is not None else (lambda: time.monotonic())
+        self._pause = sleep if sleep is not None else (lambda s: time.sleep(s))
         # A label for whoever is driving this client, resolved once. It grants
         # nothing and nothing checks it; its job is to let a refusal name a
         # party instead of reading as a broken pod.
@@ -579,15 +591,21 @@ class Pod(DebugBackend):
 
     # ── live commands ────────────────────────────────────────────────────
 
-    def exec(self, code: str) -> str:
+    def exec(self, code: str, *, retry_sticky: bool = False) -> str:
         """Execute a MicroPython code string on the pod and return stdout.
 
         Runs the ampremote exec verb. Raises PodExecError (classified reason +
         ampremote stderr) on non-zero exit, instead of a bare CalledProcessError,
         so the failure mode is legible.
+
+        retry_sticky waits out the pod's sticky SWD window: the pod refuses a
+        guarded op for a few seconds after another caller used the session, and
+        the refusal says its lease is already released. The whole code string is
+        re-run on each retry, so only a command that is refused before it does
+        anything (see _exec_guarded) may set it.
         """
         argv = self._argv("exec", code)
-        deadline = time.monotonic() + SWD_STICKY_RETRY_S
+        deadline = self._now() + SWD_STICKY_RETRY_S
         while True:
             result = self._runner(argv, capture_output=True, text=True)
             if not getattr(result, "returncode", 0):
@@ -595,13 +613,22 @@ class Pod(DebugBackend):
             blob = ((result.stdout or "") + (getattr(result, "stderr", "") or "")).lower()
             # Only the sticky window (lease already released) is waited out;
             # a lease still held by another caller is reported at once.
-            if (not any(s in blob for s in SWD_BUSY_MARKERS)
+            if (not retry_sticky
+                    or not any(s in blob for s in SWD_BUSY_MARKERS)
                     or "lease released" not in blob
-                    or time.monotonic() >= deadline):
+                    or self._now() >= deadline):
                 raise PodExecError("exec", result.returncode, result.stdout,
                                    getattr(result, "stderr", ""),
                                    caller=self.caller)
-            time.sleep(1.0)
+            self._pause(1.0)
+
+    def _exec_guarded(self, code: str) -> str:
+        """exec() for a command built by one of the guarded-op builders.
+
+        Those commands carry caller=, so the pod's SWD guard decides on them
+        before any side effect, and a sticky-window refusal is safe to retry.
+        """
+        return self.exec(code, retry_sticky=True)
 
     def eval(self, expr: str) -> str:
         """Evaluate a MicroPython expression on the pod and return the result string."""
@@ -668,48 +695,58 @@ class Pod(DebugBackend):
             % (clkdiv, caller)
         )
 
+    def _connect_worker_stream(self, port: int, worker, result: dict,
+                               what: str):
+        """Connect to the data socket that `worker` (a thread running a
+        guarded pod command) is bringing up on `port`.
+
+        The command can sit out the pod's sticky SWD window before its
+        listener exists, so polling runs while the worker is alive, for up to
+        the sticky window plus the usual connect budget. Raises RuntimeError,
+        carrying the worker's own failure when it has one, if no connection
+        was made; the worker is joined first.
+        """
+        sock = connect_stream(
+            lambda: self._resolver.endpoint(port), alive=worker.is_alive,
+            budget=_GUARDED_CONNECT_S, clock=self._now, sleep=self._pause)
+        if sock is None:
+            worker.join()
+            exc = result.get("exc")
+            detail = getattr(exc, "stderr", "") or ""
+            raise RuntimeError(
+                "could not connect to pod %s port %d: %r\n%s"
+                % (what, port, exc, detail))
+        return sock
+
     def _stream_region(self, cmd: str, payload, size: int, port: int) -> dict:
         """Start the on-pod streaming receiver, then stream payload over TCP.
 
         cmd is executed on the pod (starts a TCP listener on port). payload is
         either an open binary file object or a bytes-like object. size is the
         total byte count the pod expects. Returns the on-pod result dict.
+
+        The pod closes the socket when the flash fails part way, and its exec
+        result holds the reason. A connection error on send therefore stops the
+        send and, when the pod reported a failure (an explicit ok: False), that
+        result is returned with the send error added as send_error. Any other
+        pod output cannot explain the reset, so the send error is raised.
         """
         result: dict = {}
 
         def _run():
             try:
-                result["out"] = self.exec(cmd)
+                result["out"] = self._exec_guarded(cmd)
             except Exception as exc:  # noqa: BLE001 - surfaced to caller
                 result["exc"] = exc
 
         worker = threading.Thread(target=_run)
         worker.start()
-        sock = None
-        for _ in range(100):
-            if "exc" in result:
-                break
-            try:
-                sock = socket.create_connection(
-                    self._resolver.endpoint(port), timeout=5)
-                break
-            except OSError:
-                time.sleep(0.1)
-        if sock is None:
-            worker.join()
-            exc = result.get("exc")
-            detail = getattr(exc, "stderr", "") or ""
-            raise RuntimeError(
-                "could not connect to pod stream port %d: %r\n%s"
-                % (port, exc, detail))
+        sock = self._connect_worker_stream(port, worker, result, "stream")
         # Connect used a short timeout; the transfer itself is paced by the pod
         # (it erases the whole region before reading the socket, ~85 ms/page, so
         # the initial quiet can be tens of seconds for a large image). Block for
         # the data phase rather than timing out mid-erase.
         sock.settimeout(None)
-        # The pod closes the socket when the flash fails part way; the reason
-        # is in its exec result, so a reset on send stops the send and the
-        # result is returned rather than the bare socket error.
         send_err = None
         try:
             if hasattr(payload, "read"):
@@ -730,16 +767,21 @@ class Pod(DebugBackend):
                 sock.recv(1)   # status byte from the pod
             except OSError:
                 pass
-        except (ConnectionResetError, BrokenPipeError) as exc:
+        except ConnectionError as exc:
             send_err = exc
         finally:
             sock.close()
-        worker.join()
+            # The worker holds the pod's single REPL slot until its command
+            # ends, so no exit path may leave it running.
+            worker.join()
         if "exc" in result:
             raise result["exc"]
-        if send_err is not None and not result.get("out"):
-            raise send_err
-        return _last_dict(result.get("out", ""))
+        pod_result = _last_dict(result.get("out", ""))
+        if send_err is None:
+            return pod_result
+        if pod_result.get("ok") is False:
+            return dict(pod_result, send_error=repr(send_err))
+        raise send_err
 
     # ── CMSIS flash algorithm ─────────────────────────────────────────────
     # The pod carries no flash algorithms. One is extracted here from the
@@ -916,7 +958,8 @@ class Pod(DebugBackend):
         so an erase nested inside flash_dut's mass_erase does not re-gate and
         re-log an eviction that the enclosing call already settled."""
         self.ensure_flm_algo()
-        out = self.exec(self._erase_all_cmd(clkdiv=clkdiv, caller=self.caller))
+        out = self._exec_guarded(
+            self._erase_all_cmd(clkdiv=clkdiv, caller=self.caller))
         return _last_dict(out)
 
     def erase_dut(self, clkdiv: int = DEFAULT_SWD_CLKDIV,
@@ -949,7 +992,7 @@ class Pod(DebugBackend):
     def flash_crc(self, addr: int, length: int, clkdiv: int = DEFAULT_SWD_CLKDIV) -> dict:
         """CRC32 of a DUT flash region, read back over SWD (the pod-side
         ops.flash_crc). Returns {ok, crc, addr, length, err}."""
-        out = self.exec(
+        out = self._exec_guarded(
             "import annealage_pod.debug.ops as o; "
             "print(o.flash_crc(%d, %d, clkdiv=%d, caller=%r))"
             % (addr, length, clkdiv, self.caller)
@@ -998,7 +1041,7 @@ class Pod(DebugBackend):
                     note = "; erased 0x%08x..0x%08x, programmed %d bytes" % (
                         erased[0][0], erased[-1][1], programmed)
                 if state.get("halted"):
-                    note += "; DUT left halted at reset (dut_reset or re-flash)"
+                    note += "; DUT left halted (dut_reset or re-flash)"
                 if state.get("swd", "ok") != "ok":
                     note += "; SWD: %s" % state["swd"]
                 return {"ok": False, "addr": addr, "bytes": programmed,
@@ -1278,28 +1321,34 @@ class Pod(DebugBackend):
         """Reset the DUT: 'sysreset'/'halt' over the on-pod debug probe, or
         'nrst' over the dedicated reset wire.
 
-        mode: 'sysreset' (reset and run) or 'halt' (reset and halt at the
-        vector), both over SWD; or 'nrst' to pulse the dedicated DUT reset wire
-        (pod GP13, see hardware-setup.md section 5g). 'nrst' needs that one wire
+        mode: 'sysreset' (reset and run) or 'halt' (reset and halt), both over
+        SWD; or 'nrst' to pulse the dedicated DUT reset wire
+        (pod GP13, see hardware-setup.md section 5g). A 'halt' result carries
+        "halt", how the core stopped: "vector" (at the first instruction),
+        "nrst_race" (caught just after an nRST reset) or "in_place" (the part
+        ignored the reset catch, so the core is halted wherever it had got to
+        and is not at the start of the boot). 'nrst' needs that one wire
         but no carrier hardware, and is the path of last resort because it does
         not need a working SWD session. Its result carries "level", the reset
         line after release: 0 means the line did not come back up, so the DUT
         has no reset pull-up or is holding its own reset, and "pins", the input
         level (0/1) of the nRST, SWDIO and SWCLK pins after the pulse. hold_ms
-        sets how long nRST is held low (default 50). Power-cycle reset
-        ('power') does need carrier hardware and is not available here.
+        sets how long nRST is held low (default 50); it applies to 'nrst' only
+        and must be an integer 1..MAX_HOLD_MS, else ValueError. Power-cycle
+        reset ('power') does need carrier hardware and is not available here.
 
         Detaches a live USB/IP session first (resetting the DUT mid-forward
         wedges the pod); pass keep_attached=True to override. Refuses when
         another host holds that attachment, naming it, unless force=True bumps
         it; a forced bump adds stole_from to the result.
         """
+        hold_ms = check_hold_ms(mode, hold_ms)
         stolen = self._guard_live_attach(keep_attached, force=force)
-        out = self.exec(
-            "import annealage_pod.debug.ops as o; "
-            "print(o.reset(%r, caller=%r, hold_ms=%r))"
-            % (mode, self.caller, hold_ms)
-        )
+        args = "%r, caller=%r" % (mode, self.caller)
+        if hold_ms is not None:
+            args += ", hold_ms=%d" % hold_ms
+        out = self._exec_guarded(
+            "import annealage_pod.debug.ops as o; print(o.reset(%s))" % args)
         result = _last_dict(out)
         if stolen:
             result["stole_from"] = stolen
@@ -1520,7 +1569,7 @@ class Pod(DebugBackend):
         family-specific reads, no core halt. {"ok": False, "err": ...} if SWD
         does not connect (DUT unpowered / not wired).
         """
-        out = self.exec(
+        out = self._exec_guarded(
             "import annealage_pod.debug.ops as o; print(o.discover(caller=%r))"
             % (self.caller,))
         return _last_dict(out)
@@ -1541,7 +1590,7 @@ class Pod(DebugBackend):
         unless force=True bumps it. Returns {ok, halted, dhcsr[, stole_from]}.
         """
         stolen = self._guard_live_attach(keep_attached, force=force)
-        result = _last_dict(self.exec(
+        result = _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o; print(o.halt(caller=%r))"
             % (self.caller,)))
         if stolen:
@@ -1550,7 +1599,7 @@ class Pod(DebugBackend):
 
     def resume_dut(self) -> dict:
         """Resume the DUT core over SWD after halt_dut / reset_dut mode='halt'."""
-        return _last_dict(self.exec(
+        return _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o; print(o.resume(caller=%r))"
             % (self.caller,)))
 
@@ -1563,14 +1612,14 @@ class Pod(DebugBackend):
         halted core.
         """
         regsel = _resolve_regsel(reg)
-        return _last_dict(self.exec(
+        return _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o; print(o.read_reg(%d, caller=%r))"
             % (regsel, self.caller)))
 
     def write_reg(self, reg, value: int) -> dict:
         """Write one DUT core register over SWD (core must be halted first)."""
         regsel = _resolve_regsel(reg)
-        return _last_dict(self.exec(
+        return _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o; "
             "print(o.write_reg(%d, %d, caller=%r))"
             % (regsel, value & 0xFFFFFFFF, self.caller)))
@@ -1590,7 +1639,7 @@ class Pod(DebugBackend):
         if not 0 <= length <= self._MAX_MEM:
             raise ValueError("length %d out of range 0..%d (use read_dut for bulk)"
                              % (length, self._MAX_MEM))
-        return _last_dict(self.exec(
+        return _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o; "
             "print(o.read_mem(%d, %d, caller=%r))"
             % (addr, length, self.caller)))
@@ -1616,7 +1665,7 @@ class Pod(DebugBackend):
             return refused
         prot_arg = ("None" if not protect
                     else repr([[int(lo), int(hi)] for lo, hi in protect]))
-        return _last_dict(self.exec(
+        return _last_dict(self._exec_guarded(
             "import annealage_pod.debug.ops as o;"
             " print(o.write_mem(%d, %r, protect=%s, caller=%r))"
             % (addr, data_hex, prot_arg, self.caller)))
@@ -1643,29 +1692,14 @@ class Pod(DebugBackend):
 
         def _run():
             try:
-                result["out"] = self.exec(
+                result["out"] = self._exec_guarded(
                     self._dump_stream_cmd(addr, length, port, caller=self.caller))
             except Exception as exc:  # noqa: BLE001 - surfaced to caller
                 result["exc"] = exc
 
         worker = threading.Thread(target=_run)
         worker.start()
-        sock = None
-        for _ in range(100):
-            if "exc" in result:
-                break
-            try:
-                sock = socket.create_connection(
-                    self._resolver.endpoint(port), timeout=5)
-                break
-            except OSError:
-                time.sleep(0.1)
-        if sock is None:
-            worker.join()
-            exc = result.get("exc")
-            raise RuntimeError(
-                "could not connect to pod dump port %d: %r\n%s"
-                % (port, exc, getattr(exc, "stderr", "") or ""))
+        sock = self._connect_worker_stream(port, worker, result, "dump")
         sock.settimeout(None)   # transfer paced by the pod, do not time out
         got = 0
         try:
@@ -1716,7 +1750,7 @@ class Pod(DebugBackend):
 
         def _run():
             try:
-                result["out"] = self.exec(
+                result["out"] = self._exec_guarded(
                     self._gdb_serve_cmd(gdb_port, reset_halt, caller=self.caller))
             except Exception as exc:  # noqa: BLE001 - surfaced to caller
                 result["exc"] = exc
@@ -1729,6 +1763,8 @@ class Pod(DebugBackend):
                 pod_port=gdb_port,
                 listen_port=listen_port,
                 resume_window_ms=resume_window_ms,
+                connect_timeout=_GUARDED_CONNECT_S,
+                alive=worker.is_alive,
             )
             bound = server.serve_forever(on_listen=on_listen)
         finally:

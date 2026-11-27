@@ -376,3 +376,54 @@ hardware-validating gap 2 (2026-09-03) as an `Init()` call hanging with PC
 wandered off to `0x20000170` (deep inside neither the algorithm nor the BKPT
 trampoline) until `_call`'s timeout fired. Call `.reload()` instead of
 `.load()` whenever driving `_require_flm()`'s result directly.
+
+## 14. `mpy-cross` syntax check, and `swd_pio.py` needs `-march=armv7emsp`
+
+`mpy-cross -o /dev/null <file>` compiles a pod module on the host without a
+board, which catches syntax and scoping errors before a deploy. `swd_pio.py`
+contains `@micropython.native` methods, and the emitter then needs a target
+architecture; without one it stops with `SyntaxError: invalid arch`:
+
+```bash
+mpy-cross -march=armv7emsp -o /dev/null src/mpy/annealage_pod/debug/swd_pio.py
+```
+
+`armv7emsp` is the Thumb-2 target with a single-precision FPU that the RP2350
+port builds for.
+
+## 15. SWD WAIT, the relink and the nRST race: what a dead or slow target costs
+
+Three recovery layers sit under the FLM entry points (`flash_file`,
+`flash_stream`, `erase_all`) and `reset(mode="halt")`, and each adds time before a
+hopeless call fails. Know which one you are waiting on:
+
+- **WAIT retry (milliseconds).** `swd_pio` re-issues a transfer the target
+  answers with SWD WAIT, for up to 50 ms per transfer (`_WAIT_MS`). A cold XIP
+  read through the i.MX RT1052's FlexSPI, or a flash that is busy erasing, WAITs
+  for many transfers. The budget is time, not a retry count, because one retry
+  costs a different amount at each `clkdiv`. After a transfer fails, the next
+  `connect`/`resync` writes ABORT with DAPABORT so a hung AP transaction does not
+  stall the access after it. A WAIT that outlasts the budget is a real failure.
+- **Relink (up to 3 s).** A port that goes silent after the algorithm's `UnInit`
+  (ack=7) is re-synced with line resets and reconnected for up to 3 s
+  (`_RESYNC_MS`). The diag log shows `begin_relink`.
+- **nRST race (up to about 3 s more).** Only if the relink fails, and only on
+  paths that may reset the DUT anyway: pulse nRST, release it, then retry connect
+  and halt in a tight loop from the release instant, up to three attempts. It
+  exists for parts whose reset input is POR-style: while nRST is low the whole
+  debug logic is in reset, and a halt armed before the release is lost, so the
+  only way to catch the core is to be connected the moment it comes back. If nRST
+  is still low after the first attempt the line is not wired, has no DUT pull-up,
+  or the DUT holds it, and the remaining attempts are skipped.
+
+A dead target therefore fails after about 6 s in total (about 4 s when nRST stays
+low), so a host that connects to a data socket opened by one of these calls has
+to keep polling for that long. `pod.client` does: it polls for the sticky-window
+wait plus 10 s.
+
+`reset(mode="halt")` reports how the core came to be halted: `vector` (the reset
+catch fired), `nrst_race` (caught by the race above) or `in_place` (the part
+ignored the catch for 150 ms and was halted wherever it had got to, possibly
+mid-boot). Treat `in_place` as "halted", not as "halted at the start of the
+boot". `dut_reset(mode="nrst", hold_ms=...)` pulses the same wire without any
+SWD session when you need a longer low time than the default 50 ms.

@@ -16,7 +16,7 @@ Cross-cutting plan. Source: the 2026-11 i.MX RT1052 (Seeed Arch Mix, pod-b) inci
 | Before the algorithm's `Init` sets up the FlexSPI clock, any FlexSPI register or XIP access stalls the AHB-AP for good; only a reset (nRST) clears it | `write_dp 0x8: WAIT` after DAPABORT | observed |
 | An interrupted flash leaves a mixed old/new image that boots into a state with dead SWD | original incident | `[INFERENCE]`, likely |
 | App watchdog keeps counting while the core is halted between streams (WDBG=0 default) | theory from `mpy-usb2can`; no `algo_reset` record seen | unconfirmed |
-| SIO readback of SWDIO/SWCLK is not a useful indicator | swdio=0 on a live board | observed |
+| SIO readback of SWDIO/SWCLK is not a reliable indicator on its own | swdio=0 on a live board | observed; kept as the `pins` hint on `reset --mode nrst`, not used for verdicts |
 
 The fixes added during the incident (`_ensure` retry, `_flm_begin` relink then `begin_nrst`, `_halt_under_nrst`, `_held_at_reset`) are ad hoc fallbacks in three places. This plan replaces them with one declared mechanism.
 
@@ -102,7 +102,7 @@ Gate: a stated cause with a log that shows it, and the matching profile default.
 ### W7. Diagnostics
 
 - `pod dut diagnose <label>` / MCP `dut_diagnose`: runs, without flashing, DPIDR read, nRST level before/during/after a pulse, DPIDR during and after reset, acquire ladder dry run, FLM presence, and the profile. Returns a verdict: `ok`, `no_target_power`, `nrst_not_wired`, `port_silent_running`, `port_silent_always`, `needs_rom_recovery`, with the evidence.
-- Drop the SWDIO/SWCLK SIO readback from `reset --mode nrst` results; keep `nrst`. Pin levels for SWD pins only via `diagnose`, with the PIO released and pull-up/pull-down both sampled (the method that gave a meaningful answer by hand).
+- `reset --mode nrst` keeps returning `pins` (the nRST, SWDIO and SWCLK input levels after the pulse) as a coarse hint, documented as such in `debug-stack.md`: a live DUT can read SWDIO 0, so it never decides a verdict. The verdict-grade pin levels come only from `diagnose`, with the PIO released and pull-up/pull-down both sampled (the method that gave a meaningful answer by hand).
 - Lease message and partial-progress output name the acquire rung and the profile in use.
 
 Gate: on a deliberately unplugged SWD cable, an unpowered DUT, and the Arch Mix in Mboot, `diagnose` returns three different correct verdicts.
@@ -112,7 +112,6 @@ Gate: on a deliberately unplugged SWD cable, an unpowered DUT, and the Arch Mix 
 - `docs/pod/debug-stack.md`: reset ladder, profile, verify modes, flash state, diagnose.
 - `docs/pod/troubleshooting.md`: the dead-SWD ladder for a consumer, ending at the ROM downloader.
 - `docs/pod/hardware-setup.md`: nRST wiring note: debug-header reset may be POR-style (Arch Mix POR_B) and what that implies.
-- Fix the stale "28 tools" counts in `docs/website-features.md` and `docs/pod/plan/mcp-surface.md`.
 - Host tests: ladder order and rung skipping per profile, profile resolution precedence, verify mode selection and the `unavailable` vs mismatch distinction, flash-state resume address. Pod-side logic is tested with the existing stubbed `swd_dap` approach in `tests/test_ops_swd.py`.
 
 ## Order

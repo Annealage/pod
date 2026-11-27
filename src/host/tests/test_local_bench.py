@@ -60,6 +60,19 @@ class TestBackendSelection:
             Pod.from_entry(bench)
 
 
+class TestPyocdResetHold:
+    @pytest.mark.parametrize("mode, hold_ms", [
+        ("sysreset", 100), ("halt", 100), ("nrst", 0), ("nrst", 5001)])
+    def test_a_hold_that_cannot_take_effect_is_refused_before_the_probe(
+            self, monkeypatch, mode, hold_ms):
+        backend = PyocdBackend("UID1", "STM32H563ZITx")
+        monkeypatch.setattr(
+            backend, "_session",
+            lambda *a, **k: pytest.fail("opened a probe session"))
+        with pytest.raises(ValueError, match="hold_ms"):
+            backend.reset_dut(mode, hold_ms=hold_ms)
+
+
 class TestRegisterNames:
     def test_register_names_and_numbers_agree(self):
         assert _regname("PC") == "pc"

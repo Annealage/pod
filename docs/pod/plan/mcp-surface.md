@@ -9,11 +9,13 @@ rebuilding one. `src/host/README.md` and `docs/website-features.md` document the
 result, and `src/host/tests/test_mcp_surface.py` holds the contract as tests.
 Validated against a live pod and a forwarded nRF52840 DUT.
 
-**28 tools as of 2026-09-04**: `dut_flm` was added to the "dut image" group
+**30 tools as of 2026-11-28**: `dut_flm` was added to the "dut image" group
 (`cmsis-flash-completion.md`), reporting or installing the DUT's CMSIS flash
 algorithm - the MCP surface previously had no way to trigger a vendor-pack
 download or point at an explicit pack, unlike the CLI's `pod flm`, which
-already could. Same contract, same test file, count updated throughout.
+already could. `pod_log` (tail the pod's debug log) and `pod_note` (free-text
+bench notes on a registry entry) joined the `pod_` group. Same contract, same
+test file, count updated throughout.
 
 Phase 3, the doc sweep, is done: `src/host/README.md` and `docs/website-features.md`
 cover both the phase-1 rename and the phase-2 session rework (session ids,
