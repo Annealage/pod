@@ -13,24 +13,39 @@
 # A single control bit selects the output vs input routine (MicroPython relocates
 # label jmp targets but not an `out pc` literal, so we avoid a jump table).
 
+import time
 import rp2
 import micropython
 from machine import Pin
+
+from .. import diaglog
 
 SWD_OK = 1      # ACK = 0b001, LSB-first on the wire
 SWD_WAIT = 2    # 0b010
 SWD_FAULT = 4   # 0b100
 
-# How many times a transfer answered with WAIT is re-issued before it fails. An
-# AP read of slow memory (a cold XIP read through the i.MX RT FlexSPI) can WAIT
-# for many transfers; a bus access that never completes still fails after this.
-_WAIT_RETRIES = 1000
+# A transfer answered with WAIT is re-issued until the target accepts it. An AP
+# read of slow memory (a cold XIP read through the i.MX RT FlexSPI, flash busy
+# during an erase) can WAIT for many transfers, so the budget is time, not a
+# retry count (the cost of one retry depends on the SWD clock and the code
+# path). A bus access that never completes still fails after _WAIT_MS, with
+# _WAIT_MAX as a cap on the retry count. The clock is read every _WAIT_CHECK
+# retries (a power of two) to keep the retry loop cheap.
+_WAIT_MS = 50
+_WAIT_MAX = 20000
+_WAIT_CHECK = 32
+
+
+def _wait_over(n, t0):
+    return n >= _WAIT_MAX or time.ticks_diff(time.ticks_ms(), t0) > _WAIT_MS
 
 
 class SWDError(Exception):
     def __init__(self, msg, ack=None):
         super().__init__(msg)
         self.ack = ack
+        diaglog.log("swd_err", msg=repr(msg))
+
 
 # Control-word routine selector (bit 0); bits 1.. carry (bit count - 1).
 SEL_OUTPUT = 0
@@ -227,23 +242,27 @@ class SWDPio:
         if self.TRN_RW:
             self.read_bits(self.TRN_RW)
 
-    def read(self, apndp, addr, _retries=_WAIT_RETRIES):
-        # Retry on WAIT (ack=2), matching pico_debug's do/while(WAIT) loop.
-        ack, val = SWD_FAULT, None
-        for _ in range(_retries):
-            ack, val = self._read_once(apndp, addr)
-            if ack != SWD_WAIT:
-                return ack, val
-        return ack, val
-
-    def _read_once(self, apndp, addr):
+    def read(self, apndp, addr):
+        # Retry on WAIT (ack=2) until the _WAIT_MS budget runs out, matching
+        # pico_debug's do/while(WAIT) loop. Returns (ack, value); on any ack
+        # other than OK, value is None.
         req = self._request(apndp, 1, addr)
-        self.write_bits(req, 8)
-        raw = self.read_bits(self.TRN_WR + 3)
-        ack = (raw >> self.TRN_WR) & 0x7
-        if ack != SWD_OK:
+        n = 0
+        t0 = 0
+        while True:
+            self.write_bits(req, 8)
+            raw = self.read_bits(self.TRN_WR + 3)
+            ack = (raw >> self.TRN_WR) & 0x7
+            if ack == SWD_OK:
+                break
             self._trn_read_to_write()
-            return ack, None
+            if ack != SWD_WAIT:
+                return ack, None
+            if n == 0:
+                t0 = time.ticks_ms()
+            n += 1
+            if not n & (_WAIT_CHECK - 1) and _wait_over(n, t0):
+                return ack, None
         value = self.read_bits(32)
         par = self.read_bits(1)
         self._trn_read_to_write()
@@ -251,22 +270,25 @@ class SWDPio:
             return SWD_OK, ("PARITY", value)
         return SWD_OK, value
 
-    def write(self, apndp, addr, value, _retries=_WAIT_RETRIES):
-        ack = SWD_FAULT
-        for _ in range(_retries):
-            ack = self._write_once(apndp, addr, value)
+    def write(self, apndp, addr, value):
+        # Retry on WAIT like read(). Returns the final ack.
+        req = self._request(apndp, 0, addr)
+        n = 0
+        t0 = 0
+        while True:
+            self.write_bits(req, 8)
+            raw = self.read_bits(self.TRN_WR + 3)
+            ack = (raw >> self.TRN_WR) & 0x7
+            self._trn_read_to_write()
+            if ack == SWD_OK:
+                break
             if ack != SWD_WAIT:
                 return ack
-        return ack
-
-    def _write_once(self, apndp, addr, value):
-        req = self._request(apndp, 0, addr)
-        self.write_bits(req, 8)
-        raw = self.read_bits(self.TRN_WR + 3)
-        ack = (raw >> self.TRN_WR) & 0x7
-        self._trn_read_to_write()
-        if ack != SWD_OK:
-            return ack
+            if n == 0:
+                t0 = time.ticks_ms()
+            n += 1
+            if not n & (_WAIT_CHECK - 1) and _wait_over(n, t0):
+                return ack
         self.write_bits(value, 32)
         self.write_bits(parity32(value), 1)
         self.idle(8)
@@ -280,24 +302,42 @@ class SWDPio:
         # the per-word method-call chain that dominates the cost (~99% of the
         # per-word time is Python/transaction overhead, not wire time). The
         # caller must have set CSW to 32-bit auto-increment and written TAR; the
-        # SELECT bank must be AP bank 0 (CSW/TAR/DRW all live there). ACK is
-        # checked but not WAIT-retried; the caller verifies by read-back and
-        # checks sticky errors, so a stray WAIT is caught, not silently dropped.
+        # SELECT bank must be AP bank 0 (CSW/TAR/DRW all live there). A WAIT
+        # (ack=2) means the AP has not accepted the request, so no data phase
+        # follows and the request is re-issued until the _WAIT_MS budget runs
+        # out. Any other non-OK ACK raises. The caller verifies by read-back and
+        # checks sticky errors.
         sm = self.sm
         req = self._request(1, 0, 0x0C)   # AP write, DRW
         trn = self.TRN_RW
         trn_ctl = ((trn - 1) << 1 | 1) if trn else 0
+        wait_ms = _WAIT_MS
+        wait_max = _WAIT_MAX
+        wait_mask = _WAIT_CHECK - 1
+        ticks_ms = time.ticks_ms
+        ticks_diff = time.ticks_diff
         for w in words:
             w = w & 0xFFFFFFFF
-            sm.put(14)                    # 8-bit output (request)
-            sm.put(req)
-            sm.put(5)                     # 3-bit input (ACK)
-            ack = (sm.get() >> 29) & 7
-            if trn:
-                sm.put(trn_ctl)           # read->write turnaround
-                sm.get()
-            if ack != 1:                  # SWD_OK
-                raise SWDError("DRW write ack=%d" % ack, ack)
+            n = 0
+            t0 = 0
+            while True:
+                sm.put(14)                # 8-bit output (request)
+                sm.put(req)
+                sm.put(5)                 # 3-bit input (ACK)
+                ack = (sm.get() >> 29) & 7
+                if trn:
+                    sm.put(trn_ctl)       # read->write turnaround
+                    sm.get()
+                if ack == 1:              # SWD_OK
+                    break
+                if ack != 2:
+                    raise SWDError("DRW write ack=%d" % ack, ack)
+                if n == 0:
+                    t0 = ticks_ms()
+                n += 1
+                if (n & wait_mask) == 0 and (
+                        n >= wait_max or ticks_diff(ticks_ms(), t0) > wait_ms):
+                    raise SWDError("DRW write ack=%d" % ack, ack)
             sm.put(62)                    # 32-bit output (data)
             sm.put(w)
             # inline parity32(w)
@@ -324,17 +364,24 @@ class SWDPio:
         # checked (a bad read shows up as a verify mismatch); ACK is checked.
         # A WAIT (ack=2) means the AP has not finished the bus read yet (slow
         # memory, e.g. the first XIP read through the i.MX RT FlexSPI); the
-        # request is not accepted, so it is re-issued, up to _WAIT_RETRIES.
+        # request is not accepted, so it is re-issued until the _WAIT_MS budget
+        # runs out. Any other non-OK ACK raises.
         sm = self.sm
         req_drw = self._request(1, 1, 0x0C)   # AP read, DRW (posted)
         req_rb = self._request(0, 1, 0x0C)    # DP read, RDBUFF
         trn = self.TRN_RW
         trn_ctl = ((trn - 1) << 1 | 1) if trn else 0
+        wait_ms = _WAIT_MS
+        wait_max = _WAIT_MAX
+        wait_mask = _WAIT_CHECK - 1
+        ticks_ms = time.ticks_ms
+        ticks_diff = time.ticks_diff
         out = []
         push = out.append
         for _ in range(count):
             # posted DRW read: discard return, latches current word, TAR += 4
             n = 0
+            t0 = 0
             while True:
                 sm.put(14)
                 sm.put(req_drw)
@@ -345,17 +392,24 @@ class SWDPio:
                 if trn:
                     sm.put(trn_ctl)       # read->write turnaround
                     sm.get()
+                if a != 2:
+                    raise SWDError("DRW read ack=%d" % a, a)
+                if n == 0:
+                    t0 = ticks_ms()
                 n += 1
-                if a != 2 or n >= _WAIT_RETRIES:
+                if (n & wait_mask) == 0 and (
+                        n >= wait_max or ticks_diff(ticks_ms(), t0) > wait_ms):
                     raise SWDError("DRW read ack=%d" % a, a)
             sm.put(63)                    # 32-bit input (data, discard)
             sm.get()
             sm.put(1)                     # 1-bit input (parity, discard)
             sm.get()
-            sm.put(3)                     # 2-bit input (read->write turnaround)
-            sm.get()
+            if trn:
+                sm.put(trn_ctl)           # read->write turnaround
+                sm.get()
             # RDBUFF read: yields the word the posted read latched
             n = 0
+            t0 = 0
             while True:
                 sm.put(14)
                 sm.put(req_rb)
@@ -366,15 +420,21 @@ class SWDPio:
                 if trn:
                     sm.put(trn_ctl)
                     sm.get()
+                if a != 2:
+                    raise SWDError("RDBUFF read ack=%d" % a, a)
+                if n == 0:
+                    t0 = ticks_ms()
                 n += 1
-                if a != 2 or n >= _WAIT_RETRIES:
+                if (n & wait_mask) == 0 and (
+                        n >= wait_max or ticks_diff(ticks_ms(), t0) > wait_ms):
                     raise SWDError("RDBUFF read ack=%d" % a, a)
             sm.put(63)                    # 32-bit input (data)
             push(sm.get() & 0xFFFFFFFF)
             sm.put(1)
             sm.get()
-            sm.put(3)
-            sm.get()
+            if trn:
+                sm.put(trn_ctl)
+                sm.get()
         return out
 
 

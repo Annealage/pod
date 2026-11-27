@@ -2,39 +2,20 @@
 (annealage_pod.debug.flm).
 
 flm imports swd_dap for the DHCSR bit constants, and swd_dap pulls in
-machine/rp2, so it is stubbed in sys.modules with the handful of constants flm
-needs (values mirror the real swd_dap). The tests here cover the parts that are
-pure logic and were otherwise only reachable on hardware: the blob-word
-conversion, the CMSIS erase-sector map (uniform and non-uniform devices), and
-load() idempotency. The algorithm-call path (_call) needs MicroPython's
-time.ticks_ms and a live target, so it is not exercised.
+machine/rp2, so it is stubbed in sys.modules (see _pod_stubs). The tests cover
+logic that was otherwise only reachable on hardware: the blob-word conversion,
+the CMSIS erase-sector map, load() idempotency, per-call timeouts, target-reset
+and timeout handling in _call, and the relink and verify recovery. `_call` runs
+against a scripted core with an injected clock.
 """
 
-import os
-import sys
 import types
 
 import pytest
 
-_MPY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "mpy"))
-if _MPY not in sys.path:
-    sys.path.insert(0, _MPY)
+from ._pod_stubs import install
 
-# Share the stub with test_ops_swd (whichever module imports first creates it);
-# set the constants unconditionally so import order does not matter.
-_swd_dap = sys.modules.setdefault(
-    "annealage_pod.debug.swd_dap", types.ModuleType("annealage_pod.debug.swd_dap"))
-_swd_dap.DHCSR = 0xE000EDF0
-_swd_dap.DBGKEY = 0xA05F << 16
-_swd_dap.C_DEBUGEN = 1 << 0
-_swd_dap.C_HALT = 1 << 1
-_swd_dap.C_MASKINTS = 1 << 3
-_swd_dap.S_HALT = 1 << 17
-_swd_dap.S_RESET_ST = 1 << 25
-if not hasattr(_swd_dap, "TransferError"):
-    _swd_dap.TransferError = type("TransferError", (Exception,), {})
-_swd_dap.SWDError = type("SWDError", (Exception,), {})
-_swd_dap.LinkError = (_swd_dap.TransferError, _swd_dap.SWDError)
+_swd_dap = install()
 
 import annealage_pod.debug.flm as flm          # noqa: E402
 
@@ -236,7 +217,17 @@ def test_program_page_raises_a_short_pack_timeout_to_the_floor():
     f = _flasher(dict(_UNIFORM, timeout_prog_ms=100))
     f._call = _RecordingCall()
     f.program_page(0x1000, b"\x00" * 16)
-    assert f._call.calls == [(_UNIFORM["pc_program_page"], 1000)]
+    assert f._call.calls == [(_UNIFORM["pc_program_page"], flm._MIN_CALL_MS)]
+
+
+@pytest.mark.parametrize("algo", [_UNIFORM,
+                                  dict(_UNIFORM, timeout_prog_ms=None),
+                                  dict(_UNIFORM, timeout_prog_ms=0)])
+def test_program_page_without_a_declared_timeout_gets_8s(algo):
+    f = _flasher(algo)
+    f._call = _RecordingCall()
+    f.program_page(0x1000, b"\x00" * 16)
+    assert f._call.calls == [(_UNIFORM["pc_program_page"], 8000)]
 
 
 def test_erase_all_scales_the_sector_timeout_by_sector_count_for_erasechip():
@@ -319,6 +310,23 @@ def test_uninit_after_reset_is_skipped_and_the_reset_error_survives(monkeypatch)
         f._call(0x20000061)           # no further calls until reload()
 
 
+class _StuckCM(_CallCM):
+    """Algorithm never halts; the halt request itself fails on a dead port."""
+
+    def halt(self):
+        raise _swd_dap.TransferError("write_ap 0x4: ack=7")
+
+
+def test_a_timed_out_call_marks_the_algorithm_lost_even_if_the_halt_fails(monkeypatch):
+    monkeypatch.setattr(flm, "time", types.SimpleNamespace(
+        ticks_ms=lambda: 0, ticks_diff=lambda a, b: 10 ** 6))
+    f = flm.FLMFlasher(_FakeAP(), _StuckCM([0]), _UNIFORM)
+    with pytest.raises(_swd_dap.TransferError):
+        f._call(0x20000061, 0x1000, timeout_ms=10)
+    with pytest.raises(flm.FLMError, match="state lost"):
+        f._call(0x20000061)
+
+
 class _DropCM(_CallCM):
     def __init__(self):
         super().__init__([0])
@@ -379,11 +387,11 @@ def test_resilient_also_recovers_from_a_pio_block_transfer_error():
     assert cm.reset_halted == 1
 
 
-def _verify_flasher(first_raises, second_ok=True):
-    """Flasher whose verify() fails once with a mismatch after a relink."""
-    cm = _DropCM()
-    ap = _DropAP()
-    f = flm.FLMFlasher(ap, cm, _UNIFORM)
+def _verify_flasher(remapped_ok=True):
+    """Flasher whose first verify() hits a dead port (forcing a relink), whose
+    second reads an unmapped flash (a mismatch), and whose third, after
+    Init(verify), matches or mismatches per `remapped_ok`."""
+    f = flm.FLMFlasher(_DropAP(), _DropCM(), _UNIFORM)
     f._loaded = True
     events = []
     state = {"n": 0}
@@ -392,11 +400,8 @@ def _verify_flasher(first_raises, second_ok=True):
         state["n"] += 1
         events.append("verify")
         if state["n"] == 1:
-            if first_raises == "link":
-                raise _swd_dap.SWDError("RDBUFF read ack=2")
-        if state["n"] == 2 and first_raises == "link":
-            raise flm.FLMError("verify mismatch")       # unmapped after relink
-        if state["n"] >= 3 and not second_ok:
+            raise _swd_dap.SWDError("RDBUFF read ack=2")
+        if state["n"] == 2 or not remapped_ok:
             raise flm.FLMError("verify mismatch")
     f.verify = verify
     f.init = lambda fnc, **k: events.append("init%d" % fnc)
@@ -405,13 +410,38 @@ def _verify_flasher(first_raises, second_ok=True):
 
 
 def test_verify_remaps_the_flash_after_a_relink():
-    f, events = _verify_flasher("link")
+    f, events = _verify_flasher()
     f._verify(0x1000, b"\x00" * 8)
-    assert events == ["verify", "verify", "init3", "verify", "uninit3"]
+    assert events.index("init3") < events.index("verify", events.index("init3"))
+    assert events[-1] == "uninit3"
+
+
+def test_verify_that_still_mismatches_after_init_reports_the_resync():
+    f, events = _verify_flasher(remapped_ok=False)
+    with pytest.raises(flm.FLMError, match="verify mismatch.*re-synced"):
+        f._verify(0x1000, b"\x00" * 8)
+    assert events[-1] == "uninit3"
+
+
+def test_verify_mismatch_survives_a_dead_port_during_uninit():
+    f, events = _verify_flasher(remapped_ok=False)
+
+    def dead_uninit(fnc):
+        raise _swd_dap.SWDError("write_ap 0x0: ack=7")
+    f.uninit = dead_uninit
+    with pytest.raises(flm.FLMError, match="verify mismatch"):
+        f._verify(0x1000, b"\x00" * 8)
 
 
 def test_verify_mismatch_without_a_relink_is_not_retried():
-    f, events = _verify_flasher("none")
-    f.verify = lambda a, d: (_ for _ in ()).throw(flm.FLMError("verify mismatch"))
-    with pytest.raises(flm.FLMError):
+    f = _flasher(_UNIFORM)
+    calls = []
+    f.init = lambda fnc, **k: calls.append("init")
+
+    def mismatch(addr, data):
+        calls.append("verify")
+        raise flm.FLMError("verify mismatch")
+    f.verify = mismatch
+    with pytest.raises(flm.FLMError, match="verify mismatch"):
         f._verify(0x1000, b"\x00" * 8)
+    assert calls == ["verify"]

@@ -30,7 +30,9 @@
 #                   applies until the next one's offset. Absent means uniform
 #                   sectors of page_size.
 #   timeout_prog_ms, timeout_erase_ms   optional, from the pack's FlashDevice;
-#                   None/absent falls back to _call's default.
+#                   None/absent/0 means 8000 ms per call (erase timeouts are per
+#                   sector, see erase_all). ProgramPage is never given less than
+#                   _MIN_CALL_MS.
 #
 # page_size is the *program* granularity (FlashDevice.szPage) and the sector map
 # is the *erase* granularity; they differ on most parts outside the nRF52, so
@@ -174,6 +176,9 @@ class FLMFlasher:
             if d & S_HALT:
                 break
             if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
+                # Mark the state lost before touching the target: if the halt
+                # raises, the next call must not run on a stuck algorithm.
+                self._lost = True
                 cm.halt()
                 # Where the algorithm was stuck, for diagnosing a hang (for
                 # example a flash status poll that never completes).
@@ -184,7 +189,6 @@ class FLMFlasher:
                     at = lr = "?"
                 diaglog.log("algo_timeout", pc=diaglog.h(pc), r0=diaglog.h(r0),
                             dhcsr=diaglog.h(d), ms=timeout_ms, at=at, lr=lr)
-                self._lost = True
                 raise FLMError("algo call timed out at pc=0x%08x (stuck at %s)"
                                % (pc, at))
         rc = cm.read_core_reg(0)
@@ -247,11 +251,22 @@ class FLMFlasher:
         try:
             self._resilient(lambda: self.verify(addr, data))
         except FLMError as e:
+            self._uninit_quietly(3)
             raise FLMError("%s (debug port was re-synced; flash may be unmapped "
                            "to SWD on this part, rerun with verify off and read "
                            "back by another route)" % e)
-        finally:
-            self.uninit(3)
+        except Exception:
+            self._uninit_quietly(3)
+            raise
+        self.uninit(3)
+
+    def _uninit_quietly(self, fnc):
+        # UnInit on a failure path: a dead port here must not replace the error
+        # being reported (a verify mismatch).
+        try:
+            self.uninit(fnc)
+        except LinkError as e:
+            diaglog.log("uninit_err", fnc=fnc, err=str(e).replace(" ", "_"))
 
     def erase_sector(self, addr):
         r = self._call(self.algo["pc_erase_sector"], addr,
@@ -321,7 +336,7 @@ class FLMFlasher:
                  for i in range(0, len(data), 4)]
         self.ap.write_block32(a["begin_data"], words)
         r = self._call(a["pc_program_page"], addr, len(data), a["begin_data"],
-                       timeout_ms=max(a.get("timeout_prog_ms") or 0, _MIN_CALL_MS))
+                       timeout_ms=max(a.get("timeout_prog_ms") or 8000, _MIN_CALL_MS))
         if r:
             raise FLMError("ProgramPage(0x%08x) returned %d" % (addr, r))
 

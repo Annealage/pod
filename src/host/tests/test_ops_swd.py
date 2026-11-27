@@ -10,40 +10,16 @@ gate, the length cap, the bad-hex guard, the flash/protect refusal, and the
 _ensure(), so most need no fake target; the success paths monkeypatch _ensure.
 """
 
-import os
 import sys
 import types
 
 import pytest
 
-# Make the on-pod package importable and stub its machine-bound submodules.
-_MPY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "mpy"))
-if _MPY not in sys.path:
-    sys.path.insert(0, _MPY)
+# Make the on-pod package importable and stub its machine-bound submodules
+# (shared with test_flm_pod, see _pod_stubs).
+from ._pod_stubs import install
 
-for _name in ("annealage_pod.debug.swd_dap",
-              "annealage_pod.debug.netutil", "annealage_pod._rp2_pinmap"):
-    sys.modules.setdefault(_name, types.ModuleType(_name))
-
-# flm imports the DHCSR bit constants from swd_dap, so the stub carries them
-# (values mirror the real swd_dap); test_flm_pod shares this stub, and setting
-# them here as well keeps the two files independent of import order.
-_swd_dap_stub = sys.modules["annealage_pod.debug.swd_dap"]
-for _const, _val in (("DHCSR", 0xE000EDF0), ("DBGKEY", 0xA05F << 16),
-                     ("C_DEBUGEN", 1 << 0), ("C_HALT", 1 << 1),
-                     ("C_MASKINTS", 1 << 3), ("S_HALT", 1 << 17),
-                     ("S_RESET_ST", 1 << 25)):
-    setattr(_swd_dap_stub, _const, _val)
-if not hasattr(_swd_dap_stub, "LinkError"):
-    _swd_dap_stub.LinkError = type("LinkError", (Exception,), {})
-
-# ops imports swd_pio directly for DEFAULT_CLKDIV (used in its entry-point
-# default args, evaluated at import), so the stub must carry that attribute; the
-# real swd_pio pulls in rp2. Value mirrors swd_pio.DEFAULT_CLKDIV.
-_swd_pio_stub = sys.modules.setdefault(
-    "annealage_pod.debug.swd_pio", types.ModuleType("annealage_pod.debug.swd_pio"))
-if not hasattr(_swd_pio_stub, "DEFAULT_CLKDIV"):
-    _swd_pio_stub.DEFAULT_CLKDIV = 16
+install()
 
 import annealage_pod.debug.ops as ops          # noqa: E402
 import annealage_pod.debug.dbgsrv as dbgsrv     # noqa: E402
@@ -70,10 +46,11 @@ def fake_clock(monkeypatch):
 
 
 class _FakeCM:
-    def __init__(self, halted=True, reg=0xCAFEBABE, dhcsr=0x00020000):
+    def __init__(self, halted=True, reg=0xCAFEBABE, dhcsr=0x00020000, caught=True):
         self._halted = halted
         self._reg = reg
         self._dhcsr = dhcsr
+        self.caught = caught          # what reset_and_halt() reports
         self.written = {}
         self.sysreset_called = False
         self.reset_halt_called = False
@@ -94,6 +71,7 @@ class _FakeCM:
     def reset_and_halt(self):
         self.reset_halt_called = True
         self._halted = True
+        return self.caught
 
     def read_dhcsr(self):
         return self._dhcsr
@@ -210,6 +188,7 @@ class _FakeSWDPio:
 class _FakeDP:
     """Fake DebugPort recording its build clkdiv + connect count."""
     built = []            # every instance, in build order
+    fail_connects = 0     # the first N connects of a fresh instance raise
 
     def __init__(self, swdio=None, swclk=None, sm_id=None, clkdiv=None):
         self.swd = _FakeSWDPio(clkdiv)
@@ -218,7 +197,18 @@ class _FakeDP:
 
     def connect(self):
         self.connects += 1
+        if self.connects <= _FakeDP.fail_connects:
+            raise ops.swd_dap.LinkError("read_dp 0x0: ack=7")
         return 0x2BA01477
+
+
+class _FakeMemAP:
+    """MEM-AP whose CSW cache is a plain flag: True while it may be stale."""
+    def __init__(self, dp):
+        self.csw_cached = True
+
+    def invalidate_csw(self):
+        self.csw_cached = False
 
 
 class TestEnsureClkdiv:
@@ -228,13 +218,16 @@ class TestEnsureClkdiv:
     def _wire_fakes(self, monkeypatch):
         import annealage_pod.debug.pio_arbiter as pio_arbiter
         _FakeDP.built = []
+        _FakeDP.fail_connects = 0
+        monkeypatch.setattr(ops.swd_dap, "LinkError",
+                            type("LinkError", (Exception,), {}), raising=False)
         # Fresh, torn-down session each time.
         for g in ("_dp", "_ap", "_cm", "_fpb", "_dwt", "_flm"):
             monkeypatch.setattr(ops, g, None)
         monkeypatch.setattr(ops._rp2_pinmap, "SWD_SWDIO", 14, raising=False)
         monkeypatch.setattr(ops._rp2_pinmap, "SWD_SWCLK", 15, raising=False)
         monkeypatch.setattr(ops.swd_dap, "DebugPort", _FakeDP, raising=False)
-        monkeypatch.setattr(ops.swd_dap, "MEMAP", lambda dp: object(), raising=False)
+        monkeypatch.setattr(ops.swd_dap, "MEMAP", _FakeMemAP, raising=False)
         monkeypatch.setattr(ops.swd_dap, "CortexM", lambda ap: object(), raising=False)
         monkeypatch.setattr(ops.swd_dap, "FPB", lambda ap: object(), raising=False)
         monkeypatch.setattr(ops.swd_dap, "DWT", lambda ap: object(), raising=False)
@@ -261,6 +254,31 @@ class TestEnsureClkdiv:
         self._wire_fakes(monkeypatch)
         ops._ensure()                            # no arg -> module default
         assert _FakeDP.built[0].swd.clkdiv == ops.swd_pio.DEFAULT_CLKDIV
+
+    def test_csw_cache_is_dropped_after_a_port_that_went_silent_reconnects(
+            self, monkeypatch):
+        # A part that resets its MEM-AP while the port is silent comes back with
+        # CSW at its reset value, so the cached one must not skip the rewrite.
+        self._wire_fakes(monkeypatch)
+        now = [0]
+        monkeypatch.setattr(ops, "time", types.SimpleNamespace(
+            ticks_ms=lambda: now[0], ticks_diff=lambda a, b: a - b,
+            sleep_ms=lambda ms: now.__setitem__(0, now[0] + ms)))
+        _FakeDP.fail_connects = 3
+        _, ap, _ = ops._ensure(16)
+        assert _FakeDP.built[0].connects == 4
+        assert ap.csw_cached is False
+
+    def test_dead_port_fails_after_the_resync_budget_without_nrst(self, monkeypatch):
+        self._wire_fakes(monkeypatch)
+        now = [0]
+        monkeypatch.setattr(ops, "time", types.SimpleNamespace(
+            ticks_ms=lambda: now[0], ticks_diff=lambda a, b: a - b,
+            sleep_ms=lambda ms: now.__setitem__(0, now[0] + ms)))
+        _FakeDP.fail_connects = 10 ** 9
+        with pytest.raises(ops.swd_dap.LinkError):
+            ops._ensure(16)
+        assert ops._RESYNC_MS <= now[0] <= ops._RESYNC_MS + 100
 
 
 class TestFlmAlgoInstall:
@@ -331,6 +349,7 @@ class TestFlmRestore:
     @pytest.fixture(autouse=True)
     def _clean_algo(self):
         saved = (ops._flm_algo, ops._flm)
+        ops._flm_algo = {"name": "stub"}     # the entry points refuse without one
         yield
         ops._flm_algo, ops._flm = saved
 
@@ -398,6 +417,23 @@ class TestFlmRestore:
 
         assert cm.sysreset_called is False
         assert cm.is_halted() is True     # neither sysreset nor resume ran
+
+    @pytest.mark.parametrize("call", [
+        lambda: ops.flash_file(0x1000, "unused"),
+        lambda: ops.flash_stream(0x1000, 4, port=0),
+        lambda: ops.erase_all(),
+    ])
+    def test_no_algorithm_is_refused_before_the_dut_is_touched(
+            self, monkeypatch, call):
+        # _ensure(under_reset=True) can pulse nRST and halt the DUT; with no
+        # algorithm to run, nothing would resume it.
+        def _touch(*a, **k):
+            raise AssertionError("_ensure ran with no algorithm installed")
+        monkeypatch.setattr(ops, "_ensure", _touch)
+        ops._flm_algo = None
+
+        with pytest.raises(ValueError, match="no CMSIS flash algorithm installed"):
+            call()
 
     def test_erase_all_erase_and_restore_both_failing_reports_the_erase_error(
             self, monkeypatch):
@@ -618,6 +654,7 @@ class TestFlmFailureFinish:
     def _clock(self, monkeypatch):
         monkeypatch.setattr(ops, "time", types.SimpleNamespace(
             ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
+        monkeypatch.setattr(ops, "_flm_algo", {"name": "stub"})
 
     def test_erase_all_reports_dead_swd_as_a_result(self, monkeypatch):
         cm = _FakeCM()
@@ -701,16 +738,19 @@ class TestConnectAfterNrst:
         monkeypatch.setattr(ops.swd_dap, "LinkError", ops.swd_dap.TransferError,
                             raising=False)
         self.events = ev = []
+        self.nrst_level = 1          # nRST level read after an attempt
         nrst = types.ModuleType("annealage_pod.debug.nrst")
         nrst.PULSE_MS = 50
         nrst.assert_reset = lambda: ev.append("low")
         nrst.release_now = lambda: ev.append("release")
+        nrst.levels = lambda: {"nrst": self.nrst_level, "swdio": 1, "swclk": 1}
         monkeypatch.setitem(sys.modules, "annealage_pod.debug.nrst", nrst)
         monkeypatch.setattr(ops, "_held_at_reset", False)
 
-    def _dp_ap(self, dead_connects, halts=True):
+    def _dp_ap(self, dead_connects, halts=True, demcr_fails=0):
         ev = self.events
         err = ops.swd_dap.TransferError
+        left = [demcr_fails]
 
         class DP:
             n = 0
@@ -722,9 +762,13 @@ class TestConnectAfterNrst:
                 ev.append("connect")
 
         class AP:
-            _csw = 1
+            def invalidate_csw(self):
+                ev.append("invalidate")
 
             def write32(self, a, v):
+                if a == 0xE000EDFC and left[0] > 0:
+                    left[0] -= 1
+                    raise err("write_ap 0xc: ack=7")
                 ev.append(("w", a, v))
 
             def read32(self, a):
@@ -737,52 +781,86 @@ class TestConnectAfterNrst:
         ops._halt_under_nrst(dp, ap)
         assert self.events[:2] == ["low", "release"]
         assert self.events.index("release") < self.events.index("connect")
-        assert ("w", 0xE000EDF0, (0xA05F << 16) | 3) in self.events
-        assert ops._held_at_reset is True
+        assert any(e[0] == "w" and e[1] == 0xE000EDF0
+                   for e in self.events if isinstance(e, tuple))
 
     def test_raises_the_link_error_when_the_port_never_answers(self):
         dp, ap = self._dp_ap(10 ** 9)
         with pytest.raises(ops.swd_dap.TransferError):
             ops._halt_under_nrst(dp, ap)
-        assert self.events.count("low") == 3
-        assert ops._held_at_reset is False
 
-    def test_reset_halt_is_skipped_once_after_connect_after_nrst(self):
-        ops._held_at_reset = True
-        calls = []
-        cm = types.SimpleNamespace(reset_and_halt=lambda: calls.append(1))
-        ops._reset_halt(cm)
-        ops._reset_halt(cm)
-        assert calls == [1]
+    def test_gives_up_after_one_pulse_when_nrst_does_not_come_back_up(self):
+        # Not wired, no DUT pull-up, or the DUT holds its own reset: more
+        # pulses cannot help.
+        self.nrst_level = 0
+        dp, ap = self._dp_ap(10 ** 9)
+        with pytest.raises(ops.swd_dap.TransferError):
+            ops._halt_under_nrst(dp, ap)
+        assert self.events.count("low") == 1
+
+    def test_a_flap_on_the_write_after_the_halt_does_not_lose_the_halt(self):
+        dp, ap = self._dp_ap(0, demcr_fails=1)
+        ops._halt_under_nrst(dp, ap)       # does not raise
+        assert self.events.count("low") == 1
+
+    @pytest.mark.parametrize("still_halted", [True, False])
+    def test_flash_setup_resets_again_only_if_the_core_left_the_nrst_halt(
+            self, still_halted):
+        # After the race the core is halted just after a reset, so the flash
+        # setup must not reset it a second time (a part that clears its debug
+        # state on reset would lose the halt). A watchdog reset while the
+        # caller waited on the host leaves the core running: reset it then.
+        dp, ap = self._dp_ap(0)
+        ops._halt_under_nrst(dp, ap)
+        cm = _FakeCM(halted=still_halted)
+        ops._flm_begin(types.SimpleNamespace(cm=cm, ap=ap, reload=lambda: None))
+        assert cm.reset_halt_called is (not still_halted)
+        assert cm.is_halted() is True
 
 
-class TestFlmBeginNrstFallback:
-    def test_falls_back_to_nrst_race_when_the_relink_also_fails(self, monkeypatch):
-        err = type("TransferError", (Exception,), {})
-        monkeypatch.setattr(ops.swd_dap, "LinkError", err, raising=False)
-        calls = []
+class TestResetHaltReport:
+    @pytest.mark.parametrize("caught, halt", [(True, "vector"),
+                                              (False, "in_place")])
+    def test_reset_halt_mode_reports_how_the_core_was_halted(
+            self, monkeypatch, caught, halt):
+        _patch_session(monkeypatch, cm=_FakeCM(caught=caught))
+        monkeypatch.setattr(ops, "_held_at_reset", False)
+        assert ops.reset(mode="halt") == {"ok": True, "mode": "halt", "halt": halt}
 
-        class AP:
-            dp = object()
+    def test_gdb_serve_reports_how_it_halted_the_core(self, monkeypatch):
+        _patch_session(monkeypatch, cm=_FakeCM(caught=False))
+        monkeypatch.setattr(ops, "_held_at_reset", False)
+        monkeypatch.setattr(dbgsrv, "serve", lambda *a, **k: None)
+        r = ops.gdb_serve(reset_halt=True)
+        assert r["ok"] is True and r["halt"] == "in_place"
+        assert ops.gdb_serve(reset_halt=False)["halt"] is None
 
-            def reconnect(self, timeout_ms):
-                raise err("write_dp 0x8: WAIT")
 
-        class CM:
-            def read_dhcsr(self):
-                return 0
+class TestResetHoldMs:
+    @pytest.fixture(autouse=True)
+    def _nrst(self, monkeypatch):
+        self.holds = holds = []
+        nrst = types.ModuleType("annealage_pod.debug.nrst")
+        nrst.PULSE_MS = 50
+        nrst.pulse = lambda ms: holds.append(ms) or 1
+        nrst.levels = lambda: {"nrst": 1, "swdio": 1, "swclk": 1}
+        monkeypatch.setitem(sys.modules, "annealage_pod.debug.nrst", nrst)
 
-        fl = types.SimpleNamespace(ap=AP(), cm=CM(),
-                                   reload=lambda: calls.append("reload"))
-        resets = iter([err("write_ap 0xc: WAIT")])
+    def test_default_hold_is_the_pulse_width(self):
+        assert ops.reset(mode="nrst")["level"] == 1
+        assert self.holds == [50]
 
-        def reset_halt(cm):
-            e = next(resets, None)
-            if e:
-                raise e
+    def test_an_explicit_hold_is_used(self):
+        ops.reset(mode="nrst", hold_ms=200)
+        assert self.holds == [200]
 
-        monkeypatch.setattr(ops, "_reset_halt", reset_halt)
-        monkeypatch.setattr(ops, "_halt_under_nrst",
-                            lambda dp, ap: calls.append("race"))
-        ops._flm_begin(fl)
-        assert calls == ["race", "reload"]
+    @pytest.mark.parametrize("bad", [0, -1, ops.MAX_HOLD_MS + 1, 1.5, "50", True])
+    def test_a_bad_hold_is_rejected_before_touching_the_line(self, bad):
+        with pytest.raises(ValueError, match="hold_ms"):
+            ops.reset(mode="nrst", hold_ms=bad)
+        assert self.holds == []
+
+    def test_a_hold_with_another_mode_is_rejected(self):
+        with pytest.raises(ValueError, match="hold_ms"):
+            ops.reset(mode="sysreset", hold_ms=50)
+

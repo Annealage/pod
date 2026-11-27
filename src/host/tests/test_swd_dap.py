@@ -129,3 +129,95 @@ def test_reconnect_gives_up_after_its_timeout(swd_dap, clock):
     with pytest.raises(swd_dap.TransferError):
         ap.reconnect(timeout_ms=50)
     assert clock[0] <= 60
+
+
+class _RecordingSwd:
+    """SWD transport double: answers DPIDR and the power handshake and records
+    every DP write."""
+
+    def __init__(self, d):
+        self.d = d
+        self.dp_writes = []
+
+    def jtag_to_swd(self):
+        pass
+
+    def read(self, apndp, addr):
+        if addr == self.d.DP_CTRL_STAT:
+            return self.d.SWD_OK, self.d.PWRUP_ACK
+        return self.d.SWD_OK, 0x2BA01477
+
+    def write(self, apndp, addr, value):
+        self.dp_writes.append((addr, value))
+        return self.d.SWD_OK
+
+
+def test_connect_recovery_cancels_a_pending_ap_transaction(swd_dap):
+    # A line reset may leave the AP transaction a WAIT-exhausted access started
+    # pending, so the connect's ABORT must carry DAPABORT as well.
+    swd = _RecordingSwd(swd_dap)
+    swd_dap.DebugPort(swd=swd).connect()
+    aborts = [v for a, v in swd.dp_writes if a == swd_dap.DP_ABORT]
+    assert aborts == [swd_dap.ABORT_CLEAR_ALL | swd_dap.DAPABORT]
+
+
+class _ResetAP:
+    """Core behind a system reset: the reset vector catch holds it halted only
+    when `catches`; otherwise the reset clears the halt and a later halt request
+    stops it wherever it is."""
+
+    def __init__(self, d, catches, clock):
+        self.d = d
+        self.catches = catches
+        self.clock = clock
+        self.halted = False
+        self.halt_writes_at = []
+
+    def read32(self, addr):
+        assert addr == self.d.DHCSR
+        return self.d.S_HALT if self.halted else 0
+
+    def write32(self, addr, value):
+        if addr == self.d.DHCSR and value & self.d.C_HALT:
+            self.halted = True
+            self.halt_writes_at.append(self.clock[0])
+        elif addr == self.d.AIRCR:
+            self.halted = self.catches
+
+    def reconnect(self):
+        pass
+
+
+@pytest.fixture
+def ticking(swd_dap, monkeypatch):
+    """Clock that advances 5 ms per read."""
+    now = [0]
+
+    def ticks_ms():
+        now[0] += 5
+        return now[0]
+    monkeypatch.setattr(swd_dap, "time", types.SimpleNamespace(
+        ticks_ms=ticks_ms, ticks_diff=lambda a, b: a - b))
+    return now
+
+
+def test_reset_and_halt_reports_a_caught_vector(swd_dap, ticking):
+    ap = _ResetAP(swd_dap, catches=True, clock=ticking)
+    assert swd_dap.CortexM(ap).reset_and_halt() is True
+
+
+def test_reset_and_halt_halts_in_place_and_says_so_after_the_catch_window(
+        swd_dap, ticking):
+    ap = _ResetAP(swd_dap, catches=False, clock=ticking)
+    assert swd_dap.CortexM(ap).reset_and_halt(catch_ms=150) is False
+    assert ap.halted
+    # The in-place halt is the last halt request and comes only after the
+    # catch window: a slow-booting part is given time to reach its vector.
+    assert ap.halt_writes_at[-1] - ap.halt_writes_at[0] >= 150
+
+
+def test_reset_and_halt_raises_when_the_core_cannot_be_halted(swd_dap, ticking):
+    ap = _ResetAP(swd_dap, catches=False, clock=ticking)
+    ap.write32 = lambda addr, value: None
+    with pytest.raises(swd_dap.TransferError):
+        swd_dap.CortexM(ap).reset_and_halt(catch_ms=20)

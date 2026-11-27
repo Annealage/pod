@@ -11,7 +11,9 @@
 #   CortexM   : halt / resume / reset-and-halt / step via DHCSR + AIRCR + DEMCR.
 #
 # All multi-byte values are little-endian on the wire (SWD) and host-order ints
-# here. Errors raise TransferError with the failing ACK so callers can recover.
+# here. Errors raise TransferError (DP/AP wrappers) or swd_pio.SWDError (block
+# transfers), both caught as LinkError, with the failing ACK so callers can
+# recover.
 
 import time
 
@@ -194,16 +196,20 @@ class DebugPort:
 
     # --- bring-up + power + recovery ---
     def connect(self):
+        # A line reset does not necessarily cancel an AP transaction left
+        # pending by a WAIT-exhausted access, so the recovery ABORT includes
+        # DAPABORT; otherwise the next AP transfer would WAIT on it again.
         self.swd.jtag_to_swd()
         self.dpidr = self.read_dp(DP_DPIDR)
         self._select = None
-        self.clear_sticky()
+        self.clear_sticky(abort=True)
         self.power_up()
         return self.dpidr
 
-    def clear_sticky(self):
-        # Clear all sticky error bits via ABORT; resets cached SELECT.
-        self.swd.write(0, DP_ABORT, ABORT_CLEAR_ALL)
+    def clear_sticky(self, abort=False):
+        # Clear all sticky error bits via ABORT; resets cached SELECT. abort
+        # also cancels the AP transaction in flight (DAPABORT).
+        self.swd.write(0, DP_ABORT, ABORT_CLEAR_ALL | (DAPABORT if abort else 0))
 
     def power_up(self, timeout=50):
         self.write_dp(DP_SELECT, 0)
@@ -230,7 +236,7 @@ class DebugPort:
         self.swd.jtag_to_swd()
         self.dpidr = self.read_dp(DP_DPIDR)
         self._select = None
-        self.clear_sticky()
+        self.clear_sticky(abort=True)
         stat = self.read_dp(DP_CTRL_STAT)
         if (stat & PWRUP_ACK) != PWRUP_ACK:
             self.power_up()
@@ -248,6 +254,12 @@ class MEMAP:
             self.dp.write_ap(AP_CSW, csw, self.apsel)
             self._csw = csw
 
+    def invalidate_csw(self):
+        # Forget the cached CSW so the next access rewrites it. Needed whenever
+        # the AP may have been reset behind our back (a system reset, or a
+        # re-connect of a port that went silent).
+        self._csw = None
+
     def reconnect(self, timeout_ms=500):
         # Re-establish the link after a system reset. Some parts (the i.MX
         # RT105x) reset their SW-DP and MEM-AP along with the core: the port
@@ -259,7 +271,7 @@ class MEMAP:
         while True:
             try:
                 self.dp.connect()
-                self._csw = None
+                self.invalidate_csw()
                 self.read32(DHCSR)
                 return
             except LinkError:
@@ -400,18 +412,29 @@ class CortexM:
         # next halt reports a fresh cause (mandatory; the host relies on this).
         self.ap.write32(DFSR, DFSR_CLEAR_ALL)
 
-    def reset_and_halt(self, timeout=100):
+    def _wait_halt(self, ms):
+        # Poll DHCSR until S_HALT or `ms` elapsed (at least one read).
+        t0 = time.ticks_ms()
+        while True:
+            if self.read_dhcsr() & S_HALT:
+                return True
+            if time.ticks_diff(time.ticks_ms(), t0) > ms:
+                return False
+
+    def reset_and_halt(self, catch_ms=150):
         # Catch the reset vector so the core halts at the first instruction.
+        # Returns True when the catch fired. Returns False when it did not
+        # within catch_ms and the core was halted where it was instead (see
+        # below): the core is then past reset, possibly mid-boot. Raises if the
+        # core cannot be halted either way.
         self.ap.write32(DEMCR, DEMCR_TRCENA | DEMCR_VC_CORERESET)
         self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_HALT)
         self.ap.write32(AIRCR, AIRCR_VECTKEY | AIRCR_SYSRESETREQ)
         self.ap.reconnect()
-        for _ in range(timeout):
-            dhcsr = self.read_dhcsr()
-            if dhcsr & S_HALT:
-                # leave vector catch armed off again
-                self.ap.write32(DEMCR, DEMCR_TRCENA)
-                return True
+        if self._wait_halt(catch_ms):
+            # leave vector catch armed off again
+            self.ap.write32(DEMCR, DEMCR_TRCENA)
+            return True
         # Some parts clear the core debug state on a system reset (DHCSR reads
         # with C_DEBUGEN clear), so the catch never fires and the core runs.
         # Halt it where it is; the core is past reset, which is closer to the
@@ -420,10 +443,9 @@ class CortexM:
         diaglog.log("reset_catch_missed", dhcsr=diaglog.h(dhcsr))
         self.ap.write32(DEMCR, DEMCR_TRCENA)
         self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_HALT)
-        for _ in range(timeout):
-            if self.read_dhcsr() & S_HALT:
-                diaglog.log("halt_in_place")
-                return True
+        if self._wait_halt(catch_ms):
+            diaglog.log("halt_in_place")
+            return False
         raise TransferError("reset-and-halt failed (DHCSR=0x%08x)" % self.read_dhcsr())
 
     def sysreset(self):

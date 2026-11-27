@@ -36,7 +36,7 @@ FLASH_TOP = 0x20000000          # writes below this are flash (NVMC) -> rejected
 
 # Status codes (response u8).
 STATUS_OK = 0
-STATUS_XFER = 1                 # SWD/ADIv5 TransferError
+STATUS_XFER = 1                 # SWD/ADIv5 LinkError (TransferError or SWDError)
 STATUS_BADOP = 2                # unknown opcode
 STATUS_NOTHALTED = 3            # register/memory op while the core is running
 STATUS_TIMEOUT = 4             # RESUME_WAIT window elapsed, core still running
@@ -403,7 +403,7 @@ def serve(dp, ap, cm, fpb, dwt, port=3335):
                 break
             except _NotHalted:
                 _reply(cl, STATUS_NOTHALTED)
-            except swd_dap.TransferError:
+            except swd_dap.LinkError:
                 _reply(cl, STATUS_XFER)
             except (ValueError, IndexError):
                 # MicroPython's struct raises ValueError on a short buffer; a

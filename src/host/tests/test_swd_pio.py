@@ -1,0 +1,180 @@
+"""Host-side tests for the on-pod SWD transport's WAIT handling
+(annealage_pod.debug.swd_pio).
+
+The module needs rp2/machine/micropython, so those are stubbed while the real
+file is loaded under a private name; the PIO state machine is replaced by a
+double that answers the SWD wire protocol with a scripted ACK sequence. Retry
+budgets are time based, so each test drives its own clock.
+"""
+
+import importlib.util
+import os
+import sys
+import types
+
+import pytest
+
+_PATH = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "..", "mpy", "annealage_pod", "debug",
+    "swd_pio.py"))
+_MPY = os.path.dirname(os.path.dirname(os.path.dirname(_PATH)))
+if _MPY not in sys.path:
+    sys.path.insert(0, _MPY)
+
+WAIT, OK, FAULT = 2, 1, 4
+DATA = 0x12345678
+
+
+@pytest.fixture
+def pio(monkeypatch):
+    import annealage_pod.debug  # noqa: F401 - parent package for the relative import
+    rp2 = types.ModuleType("rp2")
+    rp2.PIO = types.SimpleNamespace(OUT_HIGH=0, OUT_LOW=0, SHIFT_RIGHT=0)
+    rp2.asm_pio = lambda *a, **k: (lambda f: f)
+    mp = types.ModuleType("micropython")
+    mp.native = lambda f: f
+    machine = types.ModuleType("machine")
+    machine.Pin = object
+    for name, mod in (("rp2", rp2), ("micropython", mp), ("machine", machine)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    spec = importlib.util.spec_from_file_location(
+        "annealage_pod.debug._swd_pio_under_test", _PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeSM:
+    """Answers the transport's put/get protocol: a control word selects output
+    (followed by a data word) or input; each 3-bit input is an ACK taken from
+    `acks` (the last one repeats), a 32-bit input carries DATA."""
+
+    def __init__(self, acks):
+        self.acks = list(acks)
+        self.outputs = []        # data words written to the wire
+        self.requests = 0
+        self._want_data = False
+        self._input_bits = None
+
+    def put(self, v):
+        if self._want_data:
+            self._want_data = False
+            self.outputs.append(v)
+            return
+        if v & 1:
+            self._input_bits = (v >> 1) + 1
+        else:
+            self._want_data = True
+
+    def get(self):
+        n = self._input_bits
+        if n == 3:
+            self.requests += 1
+            ack = self.acks.pop(0) if len(self.acks) > 1 else self.acks[0]
+            return ack << 29
+        if n == 32:
+            return DATA
+        if n == 1:
+            return (bin(DATA).count("1") & 1) << 31
+        return 0
+
+
+def _swd(pio, acks):
+    swd = object.__new__(pio.SWDPio)
+    swd.sm = _FakeSM(acks)
+    return swd
+
+
+@pytest.fixture
+def clock(pio, monkeypatch):
+    """Clock that advances `step` ms per read."""
+    state = types.SimpleNamespace(now=0, step=0)
+
+    def ticks_ms():
+        state.now += state.step
+        return state.now
+    monkeypatch.setattr(pio, "time", types.SimpleNamespace(
+        ticks_ms=ticks_ms, ticks_diff=lambda a, b: a - b))
+    return state
+
+
+def test_read_retries_a_wait_until_the_target_answers(pio, clock):
+    swd = _swd(pio, [WAIT] * 5 + [OK])
+    assert swd.read(1, 0x0C) == (OK, DATA)
+    assert swd.sm.requests == 6
+
+
+def test_read_wait_budget_is_time_not_a_retry_count(pio, clock):
+    # A slow cold read WAITs for far more than the old 1000-retry cap; with the
+    # clock standing still the budget has not run out.
+    swd = _swd(pio, [WAIT] * 5000 + [OK])
+    assert swd.read(1, 0x0C) == (OK, DATA)
+
+
+def test_read_gives_up_on_a_wait_that_outlasts_the_time_budget(pio, clock):
+    clock.step = pio._WAIT_MS
+    swd = _swd(pio, [WAIT])
+    ack, val = swd.read(1, 0x0C)
+    assert ack == WAIT and val is None
+    assert swd.sm.requests < pio._WAIT_MAX
+
+
+def test_read_gives_up_on_a_wait_after_the_retry_cap_even_if_time_stands_still(
+        pio, clock):
+    swd = _swd(pio, [WAIT])
+    ack, _ = swd.read(1, 0x0C)
+    assert ack == WAIT
+    assert swd.sm.requests == pio._WAIT_MAX
+
+
+def test_read_does_not_retry_a_fault(pio, clock):
+    swd = _swd(pio, [FAULT])
+    assert swd.read(1, 0x0C) == (FAULT, None)
+    assert swd.sm.requests == 1
+
+
+def test_write_retries_a_wait_and_sends_the_data_once(pio, clock):
+    swd = _swd(pio, [WAIT, WAIT, OK])
+    assert swd.write(1, 0x0C, 0xCAFEF00D) == OK
+    assert swd.sm.requests == 3
+    assert swd.sm.outputs.count(0xCAFEF00D) == 1
+
+
+def test_write_gives_up_on_a_wait_that_outlasts_the_time_budget(pio, clock):
+    clock.step = pio._WAIT_MS
+    swd = _swd(pio, [WAIT])
+    assert swd.write(1, 0x0C, 1) == WAIT
+
+
+def test_block_read_retries_waits_on_both_transfers(pio, clock):
+    swd = _swd(pio, [WAIT, WAIT, OK, WAIT, OK])
+    assert swd.read_drw_block(1) == [DATA]
+
+
+def test_block_read_raises_when_a_wait_outlasts_the_time_budget(pio, clock):
+    clock.step = pio._WAIT_MS
+    swd = _swd(pio, [WAIT])
+    with pytest.raises(pio.SWDError) as e:
+        swd.read_drw_block(1)
+    assert e.value.ack == WAIT
+
+
+def test_block_read_raises_on_a_fault_at_once(pio, clock):
+    swd = _swd(pio, [OK, FAULT])
+    with pytest.raises(pio.SWDError) as e:
+        swd.read_drw_block(1)
+    assert e.value.ack == FAULT
+
+
+def test_block_write_retries_a_wait_without_dropping_or_repeating_a_word(pio, clock):
+    swd = _swd(pio, [OK, WAIT, WAIT, OK])
+    swd.write_drw_block([0xAAAA0001, 0xBBBB0002])
+    words = [w for w in swd.sm.outputs if w in (0xAAAA0001, 0xBBBB0002)]
+    assert words == [0xAAAA0001, 0xBBBB0002]
+
+
+def test_block_write_raises_when_a_wait_outlasts_the_time_budget(pio, clock):
+    clock.step = pio._WAIT_MS
+    swd = _swd(pio, [WAIT])
+    with pytest.raises(pio.SWDError):
+        swd.write_drw_block([1])

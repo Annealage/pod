@@ -183,8 +183,17 @@ def flm_algo_info():
     }
 
 
+# Debug-port retry budget in _ensure. A flash or erase entry point that has to
+# fall back to the nRST race adds up to _NRST_ATTEMPTS * (nrst.PULSE_MS +
+# _RACE_MS) on top of it, so a dead target costs at most about 6.2 s before the
+# call returns. flash_stream does not listen until _ensure returns, so a host
+# connecting to it must wait at least that long.
 _RESYNC_MS = 3000       # how long to retry a silent debug port before failing
 
+# How the core came to be halted by a reset-and-halt (see _reset_halt).
+_HALT_VECTOR = "vector"       # reset vector catch fired: halted at the first instruction
+_HALT_NRST = "nrst_race"      # caught by the nRST race: halted just after a reset
+_HALT_IN_PLACE = "in_place"   # vector catch missed: halted wherever the core was
 
 # Set when _halt_under_nrst left the core halted just after a reset; the next
 # _reset_halt then has nothing to do (a second reset could lose the halt on
@@ -192,6 +201,10 @@ _RESYNC_MS = 3000       # how long to retry a silent debug port before failing
 _held_at_reset = False
 
 _RACE_MS = 1000         # per-attempt window for catching the DUT after nRST release
+_NRST_ATTEMPTS = 3
+
+# Longest nRST hold reset(mode="nrst", hold_ms=...) accepts, in ms.
+MAX_HOLD_MS = 5000
 
 
 def _halt_under_nrst(dp, ap):
@@ -202,47 +215,65 @@ def _halt_under_nrst(dp, ap):
     # can be armed under reset. Pulse nRST, release it, then retry the connect
     # in a tight loop from the release instant and write the halt request as
     # soon as the port answers, before the image can disturb the pins. No
-    # logging or sleeping inside the loop: the window is tens of ms.
+    # sleeping inside the loop: the window is tens of ms. A failed connect
+    # logs one short diag record.
+    #
+    # If nRST is still low after an attempt, the line did not come back up (not
+    # wired, no pull-up on the DUT, or the DUT holds its own reset): another
+    # pulse cannot help, so the remaining attempts are skipped.
     global _held_at_reset
     from . import nrst
     halt = swd_dap.DBGKEY | swd_dap.C_DEBUGEN | swd_dap.C_HALT
     last = None
-    for attempt in range(3):
+    for attempt in range(_NRST_ATTEMPTS):
         nrst.assert_reset()
         time.sleep_ms(nrst.PULSE_MS)
         nrst.release_now()
         t0 = time.ticks_ms()
         fails = 0
         dhcsr = 0
+        halted = False
         while time.ticks_diff(time.ticks_ms(), t0) < _RACE_MS:
             try:
                 dp.connect()
-                ap._csw = None
+                ap.invalidate_csw()
                 ap.write32(swd_dap.DHCSR, halt)
                 dhcsr = ap.read32(swd_dap.DHCSR)
                 if dhcsr & swd_dap.S_HALT:
+                    ap.write32(swd_dap.DEMCR, swd_dap.DEMCR_TRCENA)
+                    halted = True
                     break
             except swd_dap.LinkError as e:
                 last = e
                 fails += 1
-        if dhcsr & swd_dap.S_HALT:
-            ap.write32(swd_dap.DEMCR, swd_dap.DEMCR_TRCENA)
+        if halted:
             diaglog.log("nrst_halt", n=attempt, fails=fails,
                         dhcsr=diaglog.h(dhcsr))
             _held_at_reset = True
             return
         diaglog.log("nrst_no_halt", n=attempt, fails=fails,
                     err=str(last).replace(" ", "_"))
+        if not nrst.levels()["nrst"]:
+            diaglog.log("nrst_stuck_low", n=attempt)
+            break
     raise last if last is not None else swd_dap.TransferError(
         "connect after nRST reset failed")
 
 
 def _reset_halt(cm):
+    # Reset the core and leave it halted. Returns how it was halted (the
+    # _HALT_* values): only _HALT_VECTOR and _HALT_NRST mean the core is at the
+    # start of the boot; _HALT_IN_PLACE means the part ignored the vector catch
+    # and the core was halted past reset.
     global _held_at_reset
     if _held_at_reset:
+        # _halt_under_nrst already reset and halted the core. The flag is only
+        # trusted while the core is still halted: the DUT can have been reset
+        # again since (a watchdog while the caller waited on the host).
         _held_at_reset = False
-        return
-    cm.reset_and_halt()
+        if cm.is_halted():
+            return _HALT_NRST
+    return _HALT_VECTOR if cm.reset_and_halt() else _HALT_IN_PLACE
 
 
 def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV, under_reset=False):
@@ -288,7 +319,20 @@ def _ensure(clkdiv=swd_pio.DEFAULT_CLKDIV, under_reset=False):
                 _halt_under_nrst(_dp, _ap)
                 break
             time.sleep_ms(20)
+    # The AP may have been reset since the last call (a DUT reset, or a port
+    # that went silent), so its CSW is not what the cache says.
+    _ap.invalidate_csw()
     return _dp, _ap, _cm
+
+
+def _check_flm_installed():
+    # Entry points call this before _ensure(under_reset=True), which can pulse
+    # nRST and halt the DUT: with nothing installed to run, that would leave the
+    # DUT halted with no operation to resume it.
+    if _flm_algo is None:
+        raise ValueError(
+            "no CMSIS flash algorithm installed; call set_flm_algo() first "
+            "(the host extracts one from the target's CMSIS pack)")
 
 
 def _require_flm():
@@ -297,10 +341,7 @@ def _require_flm():
     # _ensure built, so repeated flashes reuse the loaded algorithm session.
     # _ensure must have run first.
     global _flm
-    if _flm_algo is None:
-        raise ValueError(
-            "no CMSIS flash algorithm installed; call set_flm_algo() first "
-            "(the host extracts one from the target's CMSIS pack)")
+    _check_flm_installed()
     if _flm is None:
         from . import flm
         _flm = flm.FLMFlasher(_ap, _cm, _flm_algo)
@@ -453,6 +494,7 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
     # covered region once (so a multi-page image is not partially erased),
     # then feed the image in page-sized chunks with erase=False so the whole
     # file is never resident in pod RAM (_flm_program_file).
+    _check_flm_installed()
     dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     f = open(path, "rb")
@@ -476,7 +518,7 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
         f.close()
         # In the finally so a failed or interrupted program never leaves the DUT
         # parked on the algorithm's own breakpoint. A failure after the DUT was
-        # touched leaves the core halted at the reset vector (_flm_finish).
+        # touched leaves the core halted after a reset (_flm_finish).
         err, state = _flm_finish(cm, err, touched)
     return {"ok": err is None, "addr": addr, "bytes": n, "ms": dt, "state": state}
 
@@ -496,6 +538,7 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     import socket
 
     diaglog.log("flash_stream", addr=diaglog.h(addr), len=total_len, chunk=chunk)
+    _check_flm_installed()
     dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     page = fl.page_size
@@ -580,6 +623,7 @@ def erase_all(clkdiv=swd_pio.DEFAULT_CLKDIV):
     # yet. Past it, _flm_finish always runs, including on Ctrl-C: it restarts
     # the DUT if the erase never began, and otherwise reset-halts it (see
     # _flm_finish). Setup and erase errors are returned, not raised.
+    _check_flm_installed()
     dp, ap, cm = _ensure(clkdiv, under_reset=True)
     fl = _require_flm()
     err = _INTERRUPTED
@@ -749,20 +793,30 @@ def reset(mode="sysreset", clkdiv=swd_pio.DEFAULT_CLKDIV, hold_ms=None):
     # (unpowered, wedged, or locked target), so it must not require a debug
     # session. "level" reports the line after release - 0 means it did not come
     # back up, i.e. the DUT has no reset pull-up or is holding its own reset.
+    # hold_ms (nrst only) is how long the line is held low: a whole number of
+    # ms in 1..MAX_HOLD_MS, default nrst.PULSE_MS. Mode "halt" reports under
+    # "halt" how the core was halted (the _HALT_* values); "in_place" means the
+    # part ignored the reset vector catch and the core was halted past reset.
+    if hold_ms is not None:
+        if mode != "nrst":
+            raise ValueError("hold_ms applies to mode 'nrst' only")
+        if (isinstance(hold_ms, bool) or not isinstance(hold_ms, int)
+                or not 1 <= hold_ms <= MAX_HOLD_MS):
+            raise ValueError(
+                "hold_ms must be an integer 1..%d (got %r)" % (MAX_HOLD_MS, hold_ms))
     if mode == "nrst":
         from . import nrst as _nrst
 
-        level = _nrst.pulse(hold_ms if hold_ms else _nrst.PULSE_MS)
+        level = _nrst.pulse(_nrst.PULSE_MS if hold_ms is None else hold_ms)
         return {"ok": True, "mode": mode, "level": level,
                 "pins": _nrst.levels()}
     if mode not in ("sysreset", "halt"):
         raise ValueError("ops.reset() unknown mode: {!r}".format(mode))
     dp, ap, cm = _ensure(clkdiv, under_reset=(mode == "halt"))
     if mode == "halt":
-        _reset_halt(cm)
-    else:
-        cm.sysreset()
-        cm.resume()
+        return {"ok": True, "mode": mode, "halt": _reset_halt(cm)}
+    cm.sysreset()
+    cm.resume()
     return {"ok": True, "mode": mode}
 
 
@@ -904,8 +958,11 @@ def gdb_serve(port=3335, clkdiv=swd_pio.DEFAULT_CLKDIV, reset_halt=True):
     # would inherit and spuriously trap on. The host 'D' detach still issues its
     # own clear/resume; this is the backstop for the paths 'D' never reaches.
     dp, ap, cm = _ensure(clkdiv)
+    # "halt" in the result is how the core was halted by the reset (the _HALT_*
+    # values, see _reset_halt), None when reset_halt is off.
+    halt = None
     if reset_halt:
-        cm.reset_and_halt()
+        halt = _reset_halt(cm)
     elif not cm.is_halted():
         cm.halt()
     err = None
@@ -930,7 +987,7 @@ def gdb_serve(port=3335, clkdiv=swd_pio.DEFAULT_CLKDIV, reset_halt=True):
             cm.resume()
         except Exception:
             pass
-    return {"ok": err is None, "port": port, "err": err}
+    return {"ok": err is None, "port": port, "err": err, "halt": halt}
 
 
 @_guarded('close')
