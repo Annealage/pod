@@ -132,7 +132,7 @@ class TestDutOps:
         assert "verify=True" in cmd
         # addr is rendered as the decimal of 0x1000
         assert str(0x1000) in cmd
-        assert "verify_region=" not in cmd
+        assert "verify_region=None" in cmd
         cmd = Pod._flash_stream_cmd(0x1000, 4096, 3333, True,
                                     verify_region=(0x1000, 4096, 123))
         assert "verify_region=(4096, 4096, 123)" in cmd
@@ -1122,7 +1122,7 @@ class TestFlashVerify:
         monkeypatch.setattr(p, "_stream_region", stream)
         res = p.flash_dut(str(img), verify=verify, capture_log=False)
         assert res["ok"]
-        assert ("verify_region=" in commands[0]) is verify
+        assert ("verify_region=None" in commands[0]) is not verify
         if verify:
             assert res["verify"] == {"ok": True, "crc": zlib.crc32(data)}
         else:
@@ -1407,6 +1407,35 @@ class TestFlashChunking:
             assert a == pos
             pos += n
         assert pos == start + len(data)
+    @pytest.mark.parametrize("verify", [True, False])
+    def test_old_pod_rejects_first_subflash_before_programming(self, verify):
+        from types import SimpleNamespace
+
+        p = Pod(address=ADDRESS, repl_port=PORT)
+        started = []
+        commands = []
+
+        def old_flash_stream(addr, total, port=3333, verify=True, caller=None):
+            started.append(addr)
+            return {"ok": True, "programmed": total}
+
+        def stream(cmd, payload, size, port):
+            commands.append(cmd)
+            try:
+                exec(cmd.split(";", 1)[1],
+                     {"o": SimpleNamespace(flash_stream=old_flash_stream)})
+            except TypeError as exc:
+                return {"ok": False, "err": str(exc)}
+            return {"ok": True, "programmed": size}
+
+        p._stream_region = stream
+        result = p._flash_region_chunked(0, b"x" * 70000, 3333, verify)
+        assert not result["ok"]
+        assert "verify_region" in result["err"]
+        assert result["bytes"] == 0
+        assert len(commands) == 1
+        assert started == []
+
 
     def test_subflash_failure_stops_and_names_addr(self):
         p = self._chunk_pod()

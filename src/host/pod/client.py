@@ -668,12 +668,11 @@ class Pod(DebugBackend):
         (the default, e.g. a direct call with no client wrapper) is never
         gated, matching every other guarded-op command builder below.
         """
-        region_arg = ("" if verify_region is None
-                      else ", verify_region=%r" % (verify_region,))
+        # Require the new protocol on the first stream, before it can touch flash.
         return (
             "import annealage_pod.debug.ops as o;"
-            "print(o.flash_stream(%d, %d, port=%d, verify=%s, caller=%r%s))"
-            % (addr, total, port, bool(verify), caller, region_arg)
+            "print(o.flash_stream(%d, %d, port=%d, verify=%s, caller=%r, verify_region=%r))"
+            % (addr, total, port, bool(verify), caller, verify_region)
         )
 
     @staticmethod
