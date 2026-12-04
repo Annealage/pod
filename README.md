@@ -58,27 +58,47 @@ Status tags: **validated** = exercised on real hardware (an nRF52840 DUT) with a
 
 DUT support: the on-pod debugger speaks SWD to ARM Cortex-M targets. Any Cortex-M with a CMSIS pack is reachable in principle through the generic FLM runner; a family is only listed as validated once it has been exercised on that silicon. **nRF52840** is validated end-to-end. **i.MX RT1052** (Cortex-M7, external QSPI flash, on a Seeed Arch Mix) is validated for flash + verify through the NXP pack. **STM32** and **RP2350-as-DUT** are wired-up-pending. Non-Cortex-M parts (ESP32-class) are out of scope for SWD, but still reachable over USB/IP, GPIO/ADC, and the DUT-facing peripherals.
 
-## For agents: the MCP surface
+## Host tooling and MCP setup
 
-The whole rig sits behind an MCP server (`pod-mcp`, stdio transport) so an agent calls the hardware directly. Add it:
+The host package provides the `pod` CLI, a Python client, and the `pod-mcp` server. Install it from the repository root:
 
+```bash
+uv tool install .
 ```
-claude mcp add pod -- pod-mcp
+
+Add the local stdio MCP server to your client. Choose one scope per client:
+
+```bash
+# Claude Code: user scope works across projects; project scope is stored in .mcp.json
+claude mcp add --scope user pod -- pod-mcp
+claude mcp add --scope project pod -- pod-mcp
+
+# Codex: user configuration
+codex mcp add pod -- pod-mcp
 ```
 
-27 tools in three subject-first groups. `pod_` is the pod as a managed device (`pod_discover`, `pod_register`, `pod_info`, `pod_exec`, `pod_mount`, `pod_open`). `dut_` is the device under test by every route: its REPL as a persistent session (`dut_open`, then `session_send`/`session_read`/`session_close`) or as a one-shot (`dut_exec`); its debug port (`dut_identify`, `dut_halt`, `dut_resume`, `dut_reg`, `dut_mem`, `dut_gdb`); its flash (`dut_flash`, `dut_erase`, `dut_reset`); and the USB/IP link that carries its USB (`dut_link`). `bench_` is the pod's instruments pointed at the DUT (`bench_gpio`, `bench_adc`, `bench_la`, `bench_device`, `bench_device_regs`, `bench_uart`).
+For Codex project scope, add this to `.codex/config.toml`:
 
-A CLI invocation is derivable from a tool name and back: MCP `dut_flash` is `pod dut flash`, MCP `bench_la` is `pod bench la`.
+```toml
+[mcp_servers.pod]
+command = "pod-mcp"
+```
 
-A directly attached board with a host-connected debugger is a local bench, not a Pod: there is no MCP registration tool for it. Register it once from the host with `pod local add <label> --family <CMSIS-device> (--pyocd <probe-uid> | --from-mpy-dev <name>)`, then use the `dut_` tools against that label. `pod_register` only enrolls a network Pod found through mDNS.
+In an oh-my-pi session, add the server at user or project scope:
 
+```text
+/mcp add pod --scope user -- pod-mcp
+/mcp add pod --scope project -- pod-mcp
+```
 
-That is the "reach into hardware" made concrete: an agent flashes, halts, inspects, and re-flashes a real board without a human in the wire.
+The server connects to registered Pods over Wi-Fi. Run `pod discover`, then `pod register <label>`. MCP provides tools for the Pod, the wired DUT, and the pod's instruments. For a directly attached board, register it with `pod local add` from the CLI.
+
+See the [host tooling guide](src/host/README.md) for the CLI reference, local benches, MCP sessions, and recovery.
 
 ## Quickstart
 
-1. **Install the host tooling** from the repository root with `uv tool install .`. This installs `pod` and `pod-mcp`, including the pinned `ampremote` dependency from GitHub; it does not build firmware.
-2. **Connect the MCP server** with `claude mcp add pod -- pod-mcp`. The server uses stdio and connects to registered Pods over Wi-Fi.
+1. **Install the host tooling** from the repository root with `uv tool install .`.
+2. **Connect the MCP server** using the client-specific commands in [Host tooling and MCP setup](#host-tooling-and-mcp-setup).
 3. **Build and flash firmware only if needed**: `make` builds `firmware.uf2` and automatically initialises the pinned MicroPython checkout plus the RP2 port's required submodules. It does not recursively fetch dependencies for other MicroPython ports. On a fresh Pico with no probe, hold BOOTSEL while plugging in USB and drag `firmware.uf2` onto the mounted `RPI-RP2` drive. With a wired CMSIS-DAP probe, `make flash` programs it over SWD with both cores halted. Set Wi-Fi credentials in `config.py` (template `config.example.py`).
 4. **Wire the DUT** to the pod, at minimum SWD: pod `GP14` -> SWDIO, `GP15` -> SWCLK, and a common ground.
 5. **Find and register the pod**: `pod discover`, then `pod register <label>` (browses mDNS, stores the pod's handles and identity fingerprint).
