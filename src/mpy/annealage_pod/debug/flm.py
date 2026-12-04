@@ -95,6 +95,7 @@ class FLMFlasher:
             self.cm.halt()
         self.ap.write_block32(a["load_address"], _to_words(a["instructions"]))
         self._loaded = True
+        self._lost = False
 
     def reload(self):
         # Re-write the blob, restoring the algorithm's initialised RW data. Only
@@ -215,7 +216,9 @@ class FLMFlasher:
         if self._lost:
             return
         if "pc_unInit" in self.algo:
-            self._call(self.algo["pc_unInit"], fnc)
+            r = self._call(self.algo["pc_unInit"], fnc)
+            if r:
+                raise FLMError("UnInit(fnc=%d) returned %d" % (fnc, r))
 
     def _resilient(self, fn):
         # Some algorithms' UnInit leaves the debug port dead for a while, or
@@ -235,38 +238,65 @@ class FLMFlasher:
         diaglog.log("relink_ok")
         return fn()
 
-    def _verify(self, addr, data):
-        # Verify after UnInit(program). If the port had to be re-synced during
-        # the verify, the reset that followed left the flash unmapped on some
-        # parts (i.MX RT1052 booted from the serial downloader reads 0x40404040),
-        # so a mismatch is retried once after Init(verify), which maps it.
-        n = self._relinks
-        try:
-            self._resilient(lambda: self.verify(addr, data))
-            return
-        except FLMError:
-            if self._relinks == n:
+    def _verify_attempt(self, read):
+        # A relink resets the target and loses the flash mapping, so retry the
+        # entire Init/read/UnInit sequence rather than just the memory read.
+        def attempt():
+            self.init(3)
+            try:
+                result = read()
+            except BaseException:
+                try:
+                    self.uninit(3)
+                except Exception:
+                    pass
                 raise
-        self.init(3)                           # operation 3 = verify
-        try:
-            self._resilient(lambda: self.verify(addr, data))
-        except FLMError as e:
-            self._uninit_quietly(3)
-            raise FLMError("%s (debug port was re-synced; flash may be unmapped "
-                           "to SWD on this part, rerun with verify off and read "
-                           "back by another route)" % e)
-        except Exception:
-            self._uninit_quietly(3)
-            raise
-        self.uninit(3)
+            try:
+                self.uninit(3)
+            except LinkError as e:
+                raise FLMError("UnInit(verify) failed: %s" % e)
+            return result
+        return self._resilient(attempt)
 
-    def _uninit_quietly(self, fnc):
-        # UnInit on a failure path: a dead port here must not replace the error
-        # being reported (a verify mismatch).
-        try:
-            self.uninit(fnc)
-        except LinkError as e:
-            diaglog.log("uninit_err", fnc=fnc, err=str(e).replace(" ", "_"))
+    def _verify(self, addr, data):
+        self._verify_attempt(lambda: self.verify(addr, data))
+
+    def verify_crc(self, start, length, source_crc):
+        # Read aligned blocks into one reusable buffer, trimming the first and
+        # last words to the exact requested byte range.
+        import binascii
+        import struct
+
+        block = bytearray(1024)
+        view = memoryview(block)
+
+        def read_crc():
+            crc = 0
+            addr = start & ~3
+            skip = start - addr
+            left = length
+            while left:
+                n = min(1024 - skip, left)
+                words = self.ap.read_block32(addr, (skip + n + 3) // 4)
+                for i in range(len(words)):
+                    struct.pack_into("<I", block, i * 4, words[i])
+                crc = binascii.crc32(view[skip:skip + n], crc)
+                addr += (skip + n + 3) & ~3
+                left -= n
+                skip = 0
+            return crc & 0xffffffff
+
+        for attempt in range(3):
+            try:
+                actual = self._verify_attempt(read_crc)
+            except FLMError:
+                raise
+            except Exception as e:
+                raise FLMError("verify CRC read failed: %s" % e)
+            if actual == source_crc:
+                return actual
+        raise FLMError("verify CRC mismatch: got 0x%08x want 0x%08x"
+                       % (actual, source_crc))
 
     def erase_sector(self, addr):
         r = self._call(self.algo["pc_erase_sector"], addr,
@@ -325,8 +355,13 @@ class FLMFlasher:
                     raise FLMError("EraseChip returned %d" % r)
             else:
                 self.erase_range(a["flash_base"], a["flash_size"])
-        finally:
-            self.uninit(1)
+        except BaseException:
+            try:
+                self.uninit(1)
+            except Exception:
+                pass
+            raise
+        self.uninit(1)
 
     def program_page(self, addr, data):
         a = self.algo
@@ -350,8 +385,13 @@ class FLMFlasher:
             self.init(1)                       # operation 1 = erase
             try:
                 self.erase_range(addr, len(data))
-            finally:
-                self.uninit(1)
+            except BaseException:
+                try:
+                    self.uninit(1)
+                except Exception:
+                    pass
+                raise
+            self.uninit(1)
         self.init(2)                           # operation 2 = program
         off = 0
         while off < len(data):

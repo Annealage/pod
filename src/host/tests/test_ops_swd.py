@@ -560,6 +560,95 @@ class TestFlmRestore:
         assert cm.is_halted() is True     # not resumed into a half-written image
 
 
+@pytest.mark.parametrize("verify,fail", [(True, False), (True, True), (False, False)])
+def test_stream_region_verification_precedes_status_and_restore(monkeypatch, verify, fail):
+    import socket
+
+    events = []
+    cm = _FakeCM()
+    _patch_session(monkeypatch, cm=cm)
+    monkeypatch.setattr(ops, "_flm_algo", {"name": "stub"})
+    monkeypatch.setattr(ops, "_flm_begin", lambda fl: events.append("begin"))
+    monkeypatch.setattr(ops, "_flm_erase_range", lambda *args: events.append("erase"))
+    class Server:
+        def setsockopt(self, *args): pass
+        def bind(self, *args): pass
+        def listen(self, *args): pass
+        def close(self): pass
+    monkeypatch.setattr(socket, "socket", lambda *args: Server())
+    client = types.SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(ops.netutil, "accept", lambda *args: (client, None), raising=False)
+    monkeypatch.setattr(ops.netutil, "recv_into", lambda cl, buf: len(buf), raising=False)
+    monkeypatch.setattr(ops.netutil, "send_all",
+                        lambda cl, data, **kw: events.append(data), raising=False)
+    fl = types.SimpleNamespace(page_size=64, written=4)
+    fl.program = lambda *args, **kw: events.append(("program", kw["verify"]))
+    def verify_crc(*args):
+        events.append(("crc", args))
+        if fail:
+            raise RuntimeError("CRC mismatch")
+        return args[2]
+    fl.verify_crc = verify_crc
+    monkeypatch.setattr(ops, "_require_flm", lambda: fl)
+    original_finish = ops._flm_finish
+    def finish(*args):
+        events.append("finish")
+        return original_finish(*args)
+    monkeypatch.setattr(ops, "_flm_finish", finish)
+
+    region = (0x1000, 65540, 123)
+    result = ops.flash_stream(0x11000, 4, port=0, verify=verify, verify_region=region)
+    assert result["programmed"] == 4 and result["erase_complete"]
+    assert result["ok"] is not fail
+    assert ("program", verify) in events
+    if verify:
+        assert events.index(("crc", region)) < events.index(b"\x00" if fail else b"\x01")
+        if fail:
+            assert "CRC mismatch" in result["err"]
+            assert result["state"]["halted"]
+            assert cm.is_halted()
+        else:
+            assert result["verify_crc"] == 123
+    else:
+        assert not any(isinstance(e, tuple) and e[0] == "crc" for e in events)
+        assert "verify_crc" not in result
+    assert events.index(b"\x00" if fail else b"\x01") < events.index("finish")
+
+
+@pytest.mark.parametrize("erase_fails", [False, True])
+def test_flm_erase_range_preserves_primary_error(erase_fails):
+    def erase(addr, length):
+        if erase_fails:
+            raise ValueError("erase failed")
+    def uninit(fnc):
+        raise RuntimeError("uninit failed")
+    fl = types.SimpleNamespace(init=lambda fnc: None, erase_range=erase, uninit=uninit)
+    with pytest.raises(ValueError if erase_fails else RuntimeError,
+                       match="erase failed" if erase_fails else "uninit failed"):
+        ops._flm_erase_range(fl, 0x1000, 4)
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_flm_restore_reconnects_once_after_link_failure(retry_fails):
+    events = []
+    def reconnect(timeout_ms):
+        events.append(("reconnect", timeout_ms))
+    def sysreset():
+        events.append("reset")
+        if events.count("reset") == 1 or retry_fails:
+            raise ops.swd_dap.TransferError("reset link lost")
+    cm = types.SimpleNamespace(ap=types.SimpleNamespace(reconnect=reconnect),
+                               sysreset=sysreset,
+                               resume=lambda: events.append("resume"))
+    if retry_fails:
+        with pytest.raises(ops.swd_dap.TransferError, match="reset link lost"):
+            ops._flm_restore(cm)
+        assert events == ["reset", ("reconnect", ops._RESYNC_MS), "reset"]
+    else:
+        ops._flm_restore(cm)
+        assert events == ["reset", ("reconnect", ops._RESYNC_MS), "reset", "resume"]
+
+
 class TestSwdGuard:
     """The phase-7 re-entrancy guard (conflict-legibility.md item 5): a plain
     mutex on holders "swd" for genuinely concurrent entry, plus a short sticky

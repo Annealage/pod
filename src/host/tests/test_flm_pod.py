@@ -387,61 +387,164 @@ def test_resilient_also_recovers_from_a_pio_block_transfer_error():
     assert cm.reset_halted == 1
 
 
-def _verify_flasher(remapped_ok=True):
-    """Flasher whose first verify() hits a dead port (forcing a relink), whose
-    second reads an unmapped flash (a mismatch), and whose third, after
-    Init(verify), matches or mismatches per `remapped_ok`."""
+def test_verify_reinitialises_after_link_failure():
     f = flm.FLMFlasher(_DropAP(), _DropCM(), _UNIFORM)
-    f._loaded = True
     events = []
-    state = {"n": 0}
+    f.init = lambda fnc: events.append("init")
+    f.uninit = lambda fnc: events.append("uninit")
 
     def verify(addr, data):
-        state["n"] += 1
-        events.append("verify")
-        if state["n"] == 1:
-            raise _swd_dap.SWDError("RDBUFF read ack=2")
-        if state["n"] == 2 or not remapped_ok:
-            raise flm.FLMError("verify mismatch")
+        events.append("read")
+        if events.count("read") == 1:
+            raise _swd_dap.SWDError("link lost")
     f.verify = verify
-    f.init = lambda fnc, **k: events.append("init%d" % fnc)
-    f.uninit = lambda fnc: events.append("uninit%d" % fnc)
-    return f, events
+    f._verify(0x1000, b"abc")
+    assert events == ["init", "read", "uninit", "init", "read", "uninit"]
+    assert f.cm.reset_halted == 1
 
 
-def test_verify_remaps_the_flash_after_a_relink():
-    f, events = _verify_flasher()
-    f._verify(0x1000, b"\x00" * 8)
-    assert events.index("init3") < events.index("verify", events.index("init3"))
-    assert events[-1] == "uninit3"
-
-
-def test_verify_that_still_mismatches_after_init_reports_the_resync():
-    f, events = _verify_flasher(remapped_ok=False)
-    with pytest.raises(flm.FLMError, match="verify mismatch.*re-synced"):
-        f._verify(0x1000, b"\x00" * 8)
-    assert events[-1] == "uninit3"
-
-
-def test_verify_mismatch_survives_a_dead_port_during_uninit():
-    f, events = _verify_flasher(remapped_ok=False)
-
-    def dead_uninit(fnc):
-        raise _swd_dap.SWDError("write_ap 0x0: ack=7")
-    f.uninit = dead_uninit
-    with pytest.raises(flm.FLMError, match="verify mismatch"):
-        f._verify(0x1000, b"\x00" * 8)
-
-
-def test_verify_mismatch_without_a_relink_is_not_retried():
+def test_verify_preserves_mismatch_when_cleanup_fails():
     f = _flasher(_UNIFORM)
-    calls = []
-    f.init = lambda fnc, **k: calls.append("init")
-
+    f.init = lambda fnc: None
     def mismatch(addr, data):
-        calls.append("verify")
         raise flm.FLMError("verify mismatch")
-    f.verify = mismatch
+    def cleanup(fnc):
+        raise RuntimeError("cleanup failed")
+    f.verify, f.uninit = mismatch, cleanup
     with pytest.raises(flm.FLMError, match="verify mismatch"):
-        f._verify(0x1000, b"\x00" * 8)
-    assert calls == ["verify"]
+        f._verify(0x1000, b"abc")
+
+
+def test_verify_surfaces_cleanup_failure_after_success():
+    f = _flasher(_UNIFORM)
+    f.init = lambda fnc: None
+    f.verify = lambda addr, data: True
+    def cleanup(fnc):
+        raise flm.FLMError("uninit failed")
+    f.uninit = cleanup
+    with pytest.raises(flm.FLMError, match="uninit failed"):
+        f._verify(0x1000, b"abc")
+
+
+def test_verify_crc_reads_bounded_blocks_and_excludes_tail_padding():
+    import zlib
+    data = bytes(range(251)) * 9 + b"xyz"
+    f = _flasher(_UNIFORM)
+    events = []
+    f.init = lambda fnc: events.append(("init", fnc))
+    f.uninit = lambda fnc: events.append(("uninit", fnc))
+    def read(addr, count):
+        events.append(("read", count))
+        part = data[addr - 0x1000:addr - 0x1000 + count * 4]
+        part += b"\xff" * (-len(part) % 4)
+        return [int.from_bytes(part[i:i + 4], "little")
+                for i in range(0, len(part), 4)]
+    f.ap.read_block32 = read
+    crc = zlib.crc32(data)
+    assert f.verify_crc(0x1000, len(data), crc) == crc
+    assert events[0] == ("init", 3) and events[-1] == ("uninit", 3)
+    assert all(count <= 256 for op, count in events if op == "read")
+
+
+def test_verify_crc_retries_mismatch_three_times():
+    f = _flasher(_UNIFORM)
+    events = []
+    f.init = lambda fnc: events.append("init")
+    f.uninit = lambda fnc: events.append("uninit")
+    f.ap.read_block32 = lambda addr, count: [0] * count
+    with pytest.raises(flm.FLMError, match="CRC mismatch"):
+        f.verify_crc(0x1000, 4, 123)
+    assert events == ["init", "uninit"] * 3
+
+
+def test_verify_crc_empty_region():
+    f = _flasher(_UNIFORM)
+    events = []
+    f.init = lambda fnc: events.append("init")
+    f.uninit = lambda fnc: events.append("uninit")
+    assert f.verify_crc(0x1000, 0, 0) == 0
+    assert events == ["init", "uninit"]
+
+
+def test_crc_reinitialises_after_read_link_failure():
+    import zlib
+    f = flm.FLMFlasher(_DropAP(), _DropCM(), _UNIFORM)
+    events = []
+    f.init = lambda fnc: events.append("init")
+    f.uninit = lambda fnc: events.append("uninit")
+    def read(addr, count):
+        events.append("read")
+        if events.count("read") == 1:
+            raise _swd_dap.SWDError("link lost")
+        return [0x64636261]
+    f.ap.read_block32 = read
+    assert f.verify_crc(0x1000, 4, zlib.crc32(b"abcd")) == zlib.crc32(b"abcd")
+    assert events == ["init", "read", "uninit", "init", "read", "uninit"]
+    assert f.cm.reset_halted == 1
+
+
+def test_crc_read_failure_is_not_masked_by_uninit():
+    f = _flasher(_UNIFORM)
+    f.init = lambda fnc: None
+    def read(addr, count):
+        raise ValueError("read failed")
+    def cleanup(fnc):
+        raise RuntimeError("cleanup failed")
+    f.ap.read_block32, f.uninit = read, cleanup
+    with pytest.raises(flm.FLMError, match="read failed"):
+        f.verify_crc(0x1000, 4, 0)
+
+
+def test_crc_unaligned_start_and_tail_across_blocks():
+    import zlib
+    data = bytes(range(251)) * 9
+    f = _flasher(_UNIFORM)
+    f.init = lambda fnc: None
+    f.uninit = lambda fnc: None
+    reads = []
+    def read(addr, count):
+        assert addr % 4 == 0
+        reads.append(count)
+        part = data[addr - 0x1000:addr - 0x1000 + count * 4]
+        part += b"\xff" * (-len(part) % 4)
+        return [int.from_bytes(part[i:i + 4], "little")
+                for i in range(0, len(part), 4)]
+    f.ap.read_block32 = read
+    source = data[1:2054]
+    assert f.verify_crc(0x1001, len(source), zlib.crc32(source)) == zlib.crc32(source)
+    assert len(reads) > 1 and max(reads) <= 256
+
+
+@pytest.mark.parametrize("operation", ["program", "erase_all"])
+@pytest.mark.parametrize("erase_fails", [False, True])
+def test_erase_cleanup_preserves_primary_failure(operation, erase_fails):
+    f = _flasher(_UNIFORM)
+    f.init = lambda fnc: None
+    def erase(addr, length):
+        if erase_fails:
+            raise ValueError("erase failed")
+    def cleanup(fnc):
+        raise RuntimeError("uninit failed")
+    f.erase_range, f.uninit = erase, cleanup
+    with pytest.raises(ValueError if erase_fails else RuntimeError,
+                       match="erase failed" if erase_fails else "uninit failed"):
+        if operation == "program":
+            f.program(0x1000, b"abcd", verify=False)
+        else:
+            f.erase_all()
+
+
+def test_relink_reload_clears_lost_algorithm_state():
+    f, ap, cm, _, calls = _dropping()
+    cm.is_halted = lambda: True
+    def operation():
+        calls.append(1)
+        if len(calls) == 1:
+            f._lost = True
+            raise _swd_dap.TransferError("halt link failed")
+        f.load()
+        if f._lost:
+            raise flm.FLMError("state lost")
+        return "ok"
+    assert f._resilient(operation) == "ok"
+    assert cm.reset_halted == 1 and len(ap.blocks) == 1

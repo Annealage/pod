@@ -132,6 +132,10 @@ class TestDutOps:
         assert "verify=True" in cmd
         # addr is rendered as the decimal of 0x1000
         assert str(0x1000) in cmd
+        assert "verify_region=" not in cmd
+        cmd = Pod._flash_stream_cmd(0x1000, 4096, 3333, True,
+                                    verify_region=(0x1000, 4096, 123))
+        assert "verify_region=(4096, 4096, 123)" in cmd
 
     def test_reset_dut_invokes_reset(self, pod_fake, fake_runner):
         fake_runner.return_value = MagicMock(
@@ -891,11 +895,13 @@ class TestFlashDutUsesFlm:
             lambda **kw: seen.update(kw) or {"installed": True})
         monkeypatch.setattr(
             p, "_stream_region",
-            lambda cmd, payload, size, port: {"ok": True, "addr": 0,
-                                              "bytes": size, "err": None})
-        monkeypatch.setattr(p, "_verify_flashed", lambda *a, **k: {"ok": True})
+            lambda cmd, payload, size, port: {
+                "ok": True, "addr": 0, "bytes": size,
+                "verify_crc": __import__("zlib").crc32(payload)})
 
-        p.flash_dut("fake.elf")
+        result = p.flash_dut("fake.elf")
+        assert result["ok"]
+        assert result["segments"][0]["verify"]["crc"] == __import__("zlib").crc32(b"\xaa" * 8)
 
         assert seen.get("addr") == 0x0
 
@@ -922,10 +928,10 @@ class TestFlashDutUsesFlm:
 
         def _fake_stream(cmd, payload, size, port):
             events.append("stream")
-            return {"ok": True, "addr": 0, "bytes": size, "err": None}
+            return {"ok": True, "addr": 0, "bytes": size,
+                    "verify_crc": __import__("zlib").crc32(payload)}
 
         monkeypatch.setattr(p, "_stream_region", _fake_stream)
-        monkeypatch.setattr(p, "_verify_flashed", lambda *a, **k: {"ok": True})
 
         p.flash_dut("fake.elf", mass_erase=True)
 
@@ -1072,65 +1078,8 @@ class TestRecoverDutRepl:
 
 
 class TestFlashVerify:
-    """End-to-end flash verify (task #11): _verify_flashed CRC-compares a
-    just-flashed region against the source, with retries so a flaky read cannot
-    false-fail. flash_dut wires it in so a mid-stream chunk drop fails loudly."""
-
-    def _pod_with_crc(self, crc_returns):
-        """Pod whose flash_crc yields the given result dicts in sequence."""
-        import zlib  # noqa: F401 - referenced by callers building expectations
-        p = Pod(address=ADDRESS, repl_port=PORT)
-        seq = list(crc_returns)
-        calls = []
-
-        def fake_crc(addr, length, clkdiv=8):
-            calls.append((addr, length))
-            return seq.pop(0)
-
-        p.flash_crc = fake_crc
-        p._crc_calls = calls
-        return p
-
-    def test_verify_passes_on_match(self):
-        import zlib
-        src = b"firmware-bytes-example" * 8
-        want = zlib.crc32(src) & 0xFFFFFFFF
-        p = self._pod_with_crc([{"ok": True, "crc": want}])
-        v = p._verify_flashed(0x1000, src)
-        assert v["ok"] is True and v["crc"] == want
-
-    def test_verify_fails_on_persistent_mismatch(self):
-        src = b"x" * 100
-        bad = 0xDEADBEEF
-        p = self._pod_with_crc([{"ok": True, "crc": bad}] * 3)
-        v = p._verify_flashed(0x1000, src, retries=3)
-        assert v["ok"] is False
-        assert "crc mismatch" in v["err"]
-        assert len(p._crc_calls) == 3   # exhausted all retries
-
-    def test_verify_passes_when_a_retry_reads_clean(self):
-        import zlib
-        src = b"data" * 50
-        want = zlib.crc32(src) & 0xFFFFFFFF
-        # first read flaky (wrong crc), second read clean (matches)
-        p = self._pod_with_crc([{"ok": True, "crc": 0x1234},
-                                {"ok": True, "crc": want}])
-        v = p._verify_flashed(0x2000, src, retries=3)
-        assert v["ok"] is True
-        assert len(p._crc_calls) == 2   # stopped as soon as it matched
-
-    def test_verify_tolerates_read_error_then_matches(self):
-        import zlib
-        src = b"seg" * 40
-        want = zlib.crc32(src) & 0xFFFFFFFF
-        p = self._pod_with_crc([{"ok": False, "err": "flaky read"},
-                                {"ok": True, "crc": want}])
-        v = p._verify_flashed(0x3000, src, retries=3)
-        assert v["ok"] is True
-
-    def test_flash_dut_flat_fails_when_verify_mismatches(self, monkeypatch, tmp_path):
-        # A mid-stream drop: streaming reports ok, but the read-back CRC never
-        # matches -> flash_dut must return ok=False naming the verify failure.
+    @pytest.mark.parametrize("returned", [None, 0])
+    def test_binary_rejects_missing_or_bad_crc(self, monkeypatch, tmp_path, returned):
         import pod.elf_loader as el
         import pod.usbip as u
         monkeypatch.setattr(u, "ports", lambda: [])
@@ -1139,16 +1088,22 @@ class TestFlashVerify:
         img.write_bytes(b"\xa5" * 4096)
         p = Pod(addr4="10.0.0.1")
         monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {"installed": True})
-        monkeypatch.setattr(p, "_stream_region",
-                            lambda cmd, payload, size, port: {"ok": True, "addr": 0, "bytes": size})
-        monkeypatch.setattr(p, "flash_crc",
-                            lambda addr, length, clkdiv=8: {"ok": True, "crc": 0x0})  # never matches
-        res = p.flash_dut(str(img))
-        assert res["ok"] is False
-        assert "end-to-end verify" in res["err"]
-        assert res["verify"]["ok"] is False
+        monkeypatch.setattr(p, "flash_crc", lambda *a, **k: pytest.fail("post-reset CRC"))
+        def stream(cmd, payload, size, port):
+            result = {"ok": True, "bytes": size, "erase_start": 0,
+                      "erase_len": 4096}
+            if returned is not None:
+                result["verify_crc"] = returned
+            return result
+        monkeypatch.setattr(p, "_stream_region", stream)
+        res = p.flash_dut(str(img), capture_log=False)
+        assert not res["ok"]
+        assert "verify" in res["err"]
+        assert not res["verify"]["ok"]
+        assert res["bytes"] == 4096 and res["erased"] == [[0, 4096]]
 
-    def test_flash_dut_flat_passes_when_verify_matches(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("verify", [True, False])
+    def test_binary_success(self, monkeypatch, tmp_path, verify):
         import zlib
         import pod.elf_loader as el
         import pod.usbip as u
@@ -1157,35 +1112,29 @@ class TestFlashVerify:
         data = b"\xa5" * 4096
         img = tmp_path / "fw.bin"
         img.write_bytes(data)
-        want = zlib.crc32(data) & 0xFFFFFFFF
         p = Pod(addr4="10.0.0.1")
         monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {"installed": True})
-        monkeypatch.setattr(p, "_stream_region",
-                            lambda cmd, payload, size, port: {"ok": True, "addr": 0, "bytes": size})
-        monkeypatch.setattr(p, "flash_crc",
-                            lambda addr, length, clkdiv=8: {"ok": True, "crc": want})
-        res = p.flash_dut(str(img))
-        assert res["ok"] is True
-        assert res["verify"]["ok"] is True
+        monkeypatch.setattr(p, "flash_crc", lambda *a, **k: pytest.fail("post-reset CRC"))
+        commands = []
+        def stream(cmd, payload, size, port):
+            commands.append(cmd)
+            return {"ok": True, "bytes": size, "verify_crc": zlib.crc32(payload)}
+        monkeypatch.setattr(p, "_stream_region", stream)
+        res = p.flash_dut(str(img), verify=verify, capture_log=False)
+        assert res["ok"]
+        assert ("verify_region=" in commands[0]) is verify
+        if verify:
+            assert res["verify"] == {"ok": True, "crc": zlib.crc32(data)}
+        else:
+            assert "verify" not in res
 
-    def test_flash_dut_skips_verify_when_disabled(self, monkeypatch, tmp_path):
-        import pod.elf_loader as el
-        import pod.usbip as u
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: False)
-        img = tmp_path / "fw.bin"
-        img.write_bytes(b"\x00" * 512)
-        p = Pod(addr4="10.0.0.1")
-        monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {"installed": True})
-        monkeypatch.setattr(p, "_stream_region",
-                            lambda cmd, payload, size, port: {"ok": True, "addr": 0, "bytes": size})
-        called = []
-        monkeypatch.setattr(p, "flash_crc",
-                            lambda addr, length, clkdiv=8: called.append(1) or {"ok": True, "crc": 0})
-        res = p.flash_dut(str(img), verify=False)
-        assert res["ok"] is True
-        assert called == []          # verify=False -> no read-back CRC
-        assert "verify" not in res
+    def test_empty_region_needs_no_device_operation(self):
+        p = Pod(address=ADDRESS, repl_port=PORT)
+        p._stream_region = lambda *a: pytest.fail("empty stream")
+        assert p._flash_region_chunked(0x1000, b"", 3333, True) == {
+            "ok": True, "addr": 0x1000, "bytes": 0,
+            "verify": {"ok": True, "crc": 0}}
+        assert "verify" not in p._flash_region_chunked(0x1000, b"", 3333, False)
 
 
 def _loopback_resolver():
@@ -1412,14 +1361,17 @@ class TestFlashChunking:
         p = Pod(address=ADDRESS, repl_port=PORT)
         subs = []
 
-        def fake_cmd(a, n, port, verify, caller=None):
+        regions = []
+        def fake_cmd(a, n, port, verify, caller=None, verify_region=None):
             subs.append((a, n))
-            return "CMD"
+            regions.append(verify_region)
+            return verify_region
 
         p._flash_stream_cmd = fake_cmd
-        p._stream_region = lambda cmd, payload, size, port: {"ok": True,
-                                                             "addr": 0, "bytes": size}
-        p._verify_flashed = lambda lma, source, **k: {"ok": True}
+        p._stream_region = lambda cmd, payload, size, port: {
+            "ok": True, "addr": 0, "bytes": size,
+            "verify_crc": cmd[2] if cmd is not None else None}
+        p._regions = regions
         p._subs = subs
         return p
 
@@ -1485,14 +1437,33 @@ class TestFlashChunking:
         assert "left halted" in r["err"]
 
     def test_verify_runs_once_over_whole_region(self):
+        import zlib
         p = self._chunk_pod()
-        vcalls = []
-        p._verify_flashed = lambda lma, source, **k: (
-            vcalls.append((lma, len(source))) or {"ok": True})
+        p.flash_crc = lambda *a, **k: pytest.fail("post-reset CRC")
         data = b"\xaa" * (130 * 1024)
-        r = p._flash_region_chunked(0x0, data, 3333, True)
+        r = p._flash_region_chunked(0x1000, data, 3333, True)
+        crc = zlib.crc32(data)
         assert r["ok"] is True
-        assert vcalls == [(0x0, 130 * 1024)]     # one verify, whole region
+        assert p._regions == [None, None, (0x1000, len(data), crc)]
+        assert r["verify"] == {"ok": True, "crc": crc}
+
+    def test_final_verification_failure_preserves_progress_and_state(self):
+        p = self._chunk_pod()
+        calls = []
+        def stream(cmd, payload, size, port):
+            calls.append(size)
+            if len(calls) == 1:
+                return {"ok": True, "programmed": size, "erase_start": 0,
+                        "erase_len": size}
+            return {"ok": False, "err": "CRC verify failed",
+                    "programmed": size, "erase_start": 65536,
+                    "erase_len": size, "state": {"halted": True, "swd": "ok"}}
+        p._stream_region = stream
+        r = p._flash_region_chunked(0, b"x" * 70000, 3333, True)
+        assert not r["ok"] and "verify" in r["err"]
+        assert r["bytes"] == 70000
+        assert r["erased"] == [[0, 65536], [65536, 70000]]
+        assert r["state"]["halted"]
 
 
 class TestAmpremoteResolution:

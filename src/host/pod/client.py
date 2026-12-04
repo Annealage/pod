@@ -661,17 +661,19 @@ class Pod(DebugBackend):
 
     @staticmethod
     def _flash_stream_cmd(addr: int, total: int, port: int, verify: bool,
-                          caller=None) -> str:
+                          caller=None, verify_region=None) -> str:
         """Build the on-pod flash_stream invocation (pure, for testability).
 
         caller feeds the pod-side SWD re-entrancy guard (ops._guarded); None
         (the default, e.g. a direct call with no client wrapper) is never
         gated, matching every other guarded-op command builder below.
         """
+        region_arg = ("" if verify_region is None
+                      else ", verify_region=%r" % (verify_region,))
         return (
             "import annealage_pod.debug.ops as o;"
-            "print(o.flash_stream(%d, %d, port=%d, verify=%s, caller=%r))"
-            % (addr, total, port, bool(verify), caller)
+            "print(o.flash_stream(%d, %d, port=%d, verify=%s, caller=%r%s))"
+            % (addr, total, port, bool(verify), caller, region_arg)
         )
 
     @staticmethod
@@ -1010,14 +1012,17 @@ class Pod(DebugBackend):
 
     def _flash_region_chunked(self, addr: int, data: bytes, port: int,
                               verify: bool) -> dict:
-        """Flash a flash region in <=64KB page-aligned sub-flashes (#35), then
-        end-to-end verify the whole region once. Returns {ok, addr, bytes[,
+        """Flash a region in <=64KB page-aligned sub-flashes (#35), verifying
+        the whole region during the final stream. Returns {ok, addr, bytes[,
         verify, err, erased, state]}. bytes counts bytes actually programmed.
         A sub-flash failure stops and names its address; erased lists the
         [start, end) ranges whose erase was attempted (a failed erase may be
         partial) and state is the pod's post-failure core/SWD report, so a
         failed flash never hides flash that was already changed."""
+        import zlib
+
         total = len(data)
+        source_crc = zlib.crc32(data) & 0xFFFFFFFF if verify else None
         off = 0
         programmed = 0
         erased = []
@@ -1027,8 +1032,11 @@ class Pod(DebugBackend):
                 * self._FLASH_STREAM_CHUNK
             sub_end = min(addr + total, boundary)
             n = sub_end - sub_start
+            verify_region = ((addr, total, source_crc)
+                             if verify and sub_end == addr + total else None)
             cmd = self._flash_stream_cmd(sub_start, n, port, verify,
-                                         caller=self.caller)
+                                         caller=self.caller,
+                                         verify_region=verify_region)
             sub = self._stream_region(cmd, data[off:off + n], n, port)
             programmed += sub.get("programmed", n if sub.get("ok") else 0)
             if sub.get("erase_start") is not None:
@@ -1048,43 +1056,20 @@ class Pod(DebugBackend):
                         "erased": erased, "state": state,
                         "err": "flash sub-chunk at 0x%08x failed: %s%s"
                                % (sub_start, sub.get("err"), note)}
+            if verify_region is not None and sub.get("verify_crc") != source_crc:
+                actual = sub.get("verify_crc")
+                error = ("missing CRC" if actual is None else
+                         "crc mismatch: flash=%r source=0x%08x" % (actual, source_crc))
+                return {"ok": False, "addr": addr, "bytes": programmed,
+                        "erased": erased, "state": sub.get("state") or {},
+                        "verify": {"ok": False, "err": error,
+                                   "source_crc": source_crc},
+                        "err": "end-to-end verify: " + error}
             off += n
         result = {"ok": True, "addr": addr, "bytes": programmed}
         if verify:
-            v = self._verify_flashed(addr, data)
-            result["verify"] = v
-            if not v.get("ok"):
-                result["ok"] = False
-                result["err"] = "end-to-end verify: %s" % v.get("err")
+            result["verify"] = {"ok": True, "crc": source_crc}
         return result
-
-    def _verify_flashed(self, lma: int, source: bytes, clkdiv: int = DEFAULT_SWD_CLKDIV,
-                        retries: int = 3) -> dict:
-        """End-to-end verify a just-flashed region: CRC32 the source bytes and
-        compare to a pod-side read-back CRC over SWD.
-
-        The streaming program path only verifies bytes it programs per chunk, so
-        a chunk lost mid-stream (Wi-Fi reset) or a flaky per-chunk verify leaves a
-        silent hole. This re-reads the whole region and compares.
-
-        Retries the read-back to absorb the flaky-bulk-read pattern: it PASSES as
-        soon as one read-back CRC matches the source, and FAILS only if none of
-        `retries` reads match - a genuine hole never matches, while a transient
-        read glitch is corrected by a clean retry. Returns {ok, crc[, err]}.
-        """
-        import zlib
-        want = zlib.crc32(source) & 0xFFFFFFFF
-        last = "no read-back attempted"
-        for _ in range(max(1, retries)):
-            r = self.flash_crc(lma, len(source), clkdiv=clkdiv)
-            if not r.get("ok"):
-                last = "read-back error: %s" % r.get("err")
-                continue
-            got = int(r.get("crc", -1)) & 0xFFFFFFFF
-            if got == want:
-                return {"ok": True, "crc": want}
-            last = "crc mismatch: flash=0x%08x source=0x%08x" % (got, want)
-        return {"ok": False, "err": last, "source_crc": want}
 
     def flash_dut(self, image: str, target: Optional[str] = None,
                   addr: int = 0, verify: bool = True, port: int = 3333,
@@ -1100,13 +1085,10 @@ class Pod(DebugBackend):
         CMSIS-pack flash algorithm (resolved and installed on the pod first if
         it has none; see ensure_flm_algo).
 
-        With verify=True (default) each flash region is checked end-to-end after
-        programming: the region is re-read over SWD (ops.flash_crc) and its CRC32
-        compared to the source. The streaming program path verifies only the
-        bytes it programs per chunk, so a chunk lost mid-stream (e.g. a Wi-Fi
-        reset) would otherwise leave a silent hole; the read-back CRC catches it
-        (and retries absorb the occasional flaky bulk read). A verify failure
-        makes the result ok=False and names the region.
+        With verify=True (default) each flash region is checked end-to-end before
+        the final sub-flash resets the target: the pod re-reads the whole region
+        and compares its CRC32 with the source. A verify failure makes the result
+        ok=False and names the region.
 
         For ELF images (detected by the 4-byte magic, not extension):
             - flash_ranges are derived from the DUT registry entry geometry

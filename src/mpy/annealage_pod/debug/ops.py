@@ -386,8 +386,13 @@ def _flm_erase_range(flm_fl, addr, length):
     flm_fl.init(1)                                 # operation 1 = erase
     try:
         flm_fl.erase_range(addr, length)
-    finally:
-        flm_fl.uninit(1)
+    except BaseException:
+        try:
+            flm_fl.uninit(1)
+        except Exception:
+            pass
+        raise
+    flm_fl.uninit(1)
 
 
 def _flm_restore(cm):
@@ -397,8 +402,16 @@ def _flm_restore(cm):
     # plain resume re-traps on it immediately rather than continuing past it.
     # A system reset bypasses PC entirely and restarts the DUT's own firmware,
     # which is also the right outcome after a fresh flash or erase.
-    cm.sysreset()
-    cm.resume()
+    try:
+        cm.sysreset()
+        cm.resume()
+    except swd_dap.LinkError as e:
+        # An algorithm's UnInit may briefly drop SWD. Reconnect and repeat the
+        # full reset/resume sequence once; a failed retry remains a failure.
+        diaglog.log("restore_relink", err=str(e).replace(" ", "_"))
+        cm.ap.reconnect(timeout_ms=_RESYNC_MS)
+        cm.sysreset()
+        cm.resume()
 
 
 def _flm_finish(cm, err, touched):
@@ -524,7 +537,8 @@ def flash_file(addr, path, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
 
 
 @_guarded('flash_stream')
-def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_CLKDIV, verify=True):
+def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_CLKDIV,
+                 verify=True, verify_region=None):
     # Flash a DUT image streamed over TCP straight into pod RAM, no filesystem.
     # The image is received into a RAM buffer a chunk at a time and programmed
     # to the DUT over SWD; the whole image is never resident (only one chunk
@@ -588,6 +602,8 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
                 left -= got
                 diaglog.drain()
             if err == _INTERRUPTED:
+                if verify and verify_region is not None:
+                    prog["verify_crc"] = fl.verify_crc(*verify_region)
                 err = None
         except Exception as e:  # noqa: BLE001 - return as a result, not a raise
             diaglog.exc("flash_stream_exc", e)
@@ -752,13 +768,9 @@ def dump_stream(addr, length, port=3334, clkdiv=swd_pio.DEFAULT_CLKDIV):
 
 @_guarded('flash_crc')
 def flash_crc(addr, length, clkdiv=swd_pio.DEFAULT_CLKDIV):
-    # CRC32 of a DUT flash region, read over SWD - the end-to-end integrity check
-    # the streaming program path lacks. flash_stream verifies each chunk it
-    # programs, but cannot see a chunk lost mid-stream (Wi-Fi reset) or a flaky
-    # per-chunk verify; re-reading the whole region and folding a CRC catches any
-    # such hole. Reads in blocks via the MEM-AP so the region is never held whole
-    # in pod RAM (mirrors dump_stream). The host compares this against the CRC of
-    # the source image.
+    # Standalone CRC32 diagnostic of a DUT region over SWD. Unlike stream
+    # verification, this does not configure the target using the flash algorithm.
+    # Read in bounded blocks; the host compares the result with its source.
     import binascii
     import struct
     dp, ap, cm = _ensure(clkdiv)

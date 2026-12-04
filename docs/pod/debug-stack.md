@@ -87,11 +87,13 @@ calling `ops.*` directly, e.g. from a human at the REPL) is never gated -
 deliberate god-mode, not an oversight.
 
 - `info() -> {dpidr, cpuid, part, flash_kb, ram_kb}` - identify the target.
-- `flash_stream(addr, total_len, port=3333, chunk=4096, verify=True) -> {ok, addr, bytes, err, programmed, erase_start, erase_len, erase_complete, state}`
+- `flash_stream(addr, total_len, port=3333, chunk=4096, verify=True, verify_region=None) -> {ok, addr, bytes, err, programmed, erase_start, erase_len, erase_complete, state}`
   Open a short-lived TCP receiver on `port`; the host connects and streams the
-  image straight into a pod RAM buffer that is erased-once then programmed +
-  verified chunk by chunk. Nothing is written to the pod filesystem. This is
-  what `Pod.flash_dut` drives.
+  image straight into a pod RAM buffer that is erased-once then programmed and
+  verified chunk by chunk. If `verify_region` is `(start, length, source_crc)`,
+  verification also compares the whole region's CRC before the final reset and
+  returns it as `verify_crc`. `verify=False` disables both checks. Nothing is
+  written to the pod filesystem. This is what `Pod.flash_dut` drives.
 - `flash_file(addr, path, verify=True) -> {ok, addr, bytes, ms}`
   Program from a pod-resident file in bounded chunks. Use when the image is
   already on the pod; otherwise prefer `flash_stream` (no filesystem).
@@ -107,16 +109,14 @@ deliberate god-mode, not an oversight.
   `erase_complete` is false). Recover with `dut_reset` or re-flash.
 - `flash_crc(addr, length, clkdiv=16) -> {ok, crc, addr, length, err}` - CRC32 of a
   flash region read back over SWD (MEM-AP block reads, never held whole in RAM).
-  The end-to-end integrity check the streaming path lacks: `flash_stream` verifies
-  each chunk it programs, but cannot see a chunk lost mid-stream, so `Pod.flash_dut`
-  (verify=True, default) re-reads each flashed region and compares this CRC to the
-  source, failing loudly on a hole. A silent flash hole is the classic cause of a
-  forwarded DUT REPL flooding `0xff` (an erased-`0xff` gap over a printed rodata
-  string); an all-`0xff` region returns the CRC of `0xff` bytes, which a real image
-  never matches. See `troubleshooting.md` Cause 3.
+  A standalone diagnostic; unlike stream verification, it does not configure
+  the target's flash mapping with the CMSIS algorithm. `Pod.flash_dut` verifies
+  each whole source region during its final stream, while the algorithm has the
+  target configured, before resetting and resuming it. See `troubleshooting.md`
+  Cause 3 for symptoms of a flash hole.
 
-Both run the generic CMSIS-FLM algorithm in target SRAM (`flm`, see "Generic
-CMSIS-FLM flashing" below), validated on the nRF52840.
+The flashing operations run the generic CMSIS-FLM algorithm in target SRAM
+(`flm`, see "Generic CMSIS-FLM flashing" below), validated on the nRF52840.
 - `dump_stream(addr, length, port=3334) -> {ok, addr, bytes, err}`
   Open a short-lived TCP sender on `port`; reads the target in bounded blocks
   and streams them to the host. The only path that returns target contents.
@@ -146,6 +146,8 @@ CMSIS-FLM flashing" below), validated on the nRF52840.
   reset could lose the halt. The race needs the nRST wire; without it a dead
   target fails after the full wait. Diag records: `nrst_halt`, `nrst_no_halt`,
   `nrst_stuck_low`.
+  If SWD drops during the final reset/resume, the pod reconnects for up to 3 s
+  and retries that sequence once; a reconnect or retry failure is reported.
 - `reset(mode="nrst", hold_ms=None) -> {ok, mode, level, pins}` - pulses the dedicated DUT reset wire
   (pod GP13, `hardware-setup.md` section 5g) instead of going over SWD, so it
   needs no debug session and is the path to try when SWD itself is unavailable:
