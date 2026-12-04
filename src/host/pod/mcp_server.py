@@ -1916,8 +1916,12 @@ def build_server():
                 description=(
                     "Flash a firmware image to the DUT over SWD via the pod, "
                     "streamed into pod RAM (no pod filesystem). Accepts a flat "
-                    "binary or an ELF file (detected by magic, not extension); "
-                    "for ELF the DUT flash geometry must be declared in the "
+                    "binary or an ELF file (detected by magic, not extension). "
+                    "ALWAYS prefer the ELF: it carries load addresses. Use a "
+                    "flat binary with a manual addr only when no ELF exists, "
+                    "and then confirm the address against the build scripts "
+                    "or linker map first; never guess it. For ELF the DUT "
+                    "flash geometry must be declared in the "
                     "registry dut block (flash_base + flash_size). Runs the "
                     "target's CMSIS-pack flash algorithm, resolved and "
                     "installed on the pod first if it has none. Refuses "
@@ -1939,7 +1943,7 @@ def build_server():
                         },
                         "addr": {
                             "type": "integer",
-                            "description": "Flash base address (flat binary only; ignored for ELF).",
+                            "description": "Flash base address (flat binary only; ignored for ELF). Prefer an ELF instead; if a binary is unavoidable, verify this against the build scripts or linker map.",
                             "default": 0,
                         },
                         "target": {

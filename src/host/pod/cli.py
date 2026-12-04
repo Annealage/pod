@@ -1554,9 +1554,11 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
     # dut flash
     p = dut_sub.add_parser("flash", help="Flash a DUT firmware image via the pod")
     p.add_argument("label")
-    p.add_argument("image", help="Firmware image path (raw binary or ELF)")
+    p.add_argument("image", help="Firmware image path (ELF preferred; raw binary only if no ELF exists)")
     p.add_argument("--addr", default="0",
-                   help="Flash base address (default: 0; ignored for ELF)")
+                   help="Flash base address for a raw binary (default: 0; ignored for ELF). "
+                        "Prefer an ELF, which carries addresses. If a binary is unavoidable, "
+                        "check the address against the build scripts or linker map.")
     p.add_argument("--target", default=None, help="Target MCU identifier")
     p.add_argument("--keep-attached", action="store_true", dest="keep_attached",
                    help="Do not detach a live USB/IP session first (risks a wedge)")
