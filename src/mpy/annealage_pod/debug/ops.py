@@ -387,10 +387,8 @@ def _flm_erase_range(flm_fl, addr, length):
     try:
         flm_fl.erase_range(addr, length)
     except BaseException:
-        try:
-            flm_fl.uninit(1)
-        except Exception:
-            pass
+        from .flm import _uninit_after_error
+        _uninit_after_error(flm_fl, 1)
         raise
     flm_fl.uninit(1)
 

@@ -548,3 +548,44 @@ def test_relink_reload_clears_lost_algorithm_state():
         return "ok"
     assert f._resilient(operation) == "ok"
     assert cm.reset_halted == 1 and len(ap.blocks) == 1
+
+
+@pytest.mark.parametrize("method", ["bytes", "crc"])
+@pytest.mark.parametrize("failed_entry", ["pc_init", "pc_unInit"])
+def test_verify_reports_real_init_or_uninit_failure(method, failed_entry):
+    import zlib
+    f = _flasher(_UNIFORM)
+    calls = []
+    def call(pc, r0=0, r1=0, r2=0, r3=0, timeout_ms=8000):
+        calls.append((pc, r0, r2))
+        return 7 if pc == _UNIFORM[failed_entry] else 0
+    f._call = call
+    f.ap.read_block32 = lambda addr, count: [0x64636261] * count
+    name = "Init" if failed_entry == "pc_init" else "UnInit"
+    with pytest.raises(flm.FLMError, match=name + r"\(fnc=3\) returned 7"):
+        if method == "bytes":
+            f._verify(0x1000, b"abcd")
+        else:
+            f.verify_crc(0x1000, 4, zlib.crc32(b"abcd"))
+    assert calls[0] == (_UNIFORM["pc_init"], _UNIFORM["flash_base"], 3)
+    if failed_entry == "pc_unInit":
+        assert calls[-1] == (_UNIFORM["pc_unInit"], 3, 0)
+    else:
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("primary", [ValueError, KeyboardInterrupt])
+def test_verify_logs_cleanup_failure_without_masking_primary(monkeypatch, primary):
+    f = _flasher(_UNIFORM)
+    events = []
+    monkeypatch.setattr(flm.diaglog, "log",
+                        lambda event, **fields: events.append((event, fields)))
+    def call(pc, r0=0, r1=0, r2=0, r3=0, timeout_ms=8000):
+        return 9 if pc == _UNIFORM["pc_unInit"] else 0
+    f._call = call
+    def read(addr, data):
+        raise primary("read interrupted")
+    f.verify = read
+    with pytest.raises(primary, match="read interrupted"):
+        f._verify(0x1000, b"abcd")
+    assert events == [("uninit_err", {"fnc": 3, "err": "UnInit(fnc=3)_returned_9"})]

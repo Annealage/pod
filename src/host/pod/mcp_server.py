@@ -1962,7 +1962,7 @@ def build_server():
                         },
                         "verify": {
                             "type": "boolean",
-                            "description": "Read the image back and compare after programming (default true). Set false when the part cannot be read back through the memory map after the flash algorithm's UnInit.",
+                            "description": "Read back and verify the image under the CMSIS flash algorithm's verify initialisation, before the final reset (default true). Set false to skip readback verification.",
                             "default": True,
                         },
                         "force": {

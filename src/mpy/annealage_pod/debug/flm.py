@@ -66,6 +66,17 @@ def _to_words(instructions):
     return list(instructions)
 
 
+def _uninit_after_error(flasher, fnc):
+    # Cleanup must not replace the operation's original failure or interrupt.
+    try:
+        flasher.uninit(fnc)
+    except BaseException as e:
+        try:
+            diaglog.log("uninit_err", fnc=fnc, err=str(e).replace(" ", "_"))
+        except BaseException:
+            pass
+
+
 class FLMFlasher:
     def __init__(self, memap, cortexm, algo):
         self.ap = memap
@@ -80,7 +91,6 @@ class FLMFlasher:
         self._loaded = False
         self._lost = False      # set when a call is lost to a reset or timeout
         self.written = 0
-        self._relinks = 0       # debug-port re-syncs done by _resilient
 
     # ── blob loading ─────────────────────────────────────────────────────
 
@@ -234,7 +244,6 @@ class FLMFlasher:
         self.ap.reconnect(timeout_ms=_RELINK_MS)
         self.cm.reset_and_halt()
         self._loaded = False
-        self._relinks += 1
         diaglog.log("relink_ok")
         return fn()
 
@@ -246,10 +255,7 @@ class FLMFlasher:
             try:
                 result = read()
             except BaseException:
-                try:
-                    self.uninit(3)
-                except Exception:
-                    pass
+                _uninit_after_error(self, 3)
                 raise
             try:
                 self.uninit(3)
@@ -356,10 +362,7 @@ class FLMFlasher:
             else:
                 self.erase_range(a["flash_base"], a["flash_size"])
         except BaseException:
-            try:
-                self.uninit(1)
-            except Exception:
-                pass
+            _uninit_after_error(self, 1)
             raise
         self.uninit(1)
 
@@ -386,10 +389,7 @@ class FLMFlasher:
             try:
                 self.erase_range(addr, len(data))
             except BaseException:
-                try:
-                    self.uninit(1)
-                except Exception:
-                    pass
+                _uninit_after_error(self, 1)
                 raise
             self.uninit(1)
         self.init(2)                           # operation 2 = program

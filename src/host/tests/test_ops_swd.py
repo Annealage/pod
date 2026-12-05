@@ -616,7 +616,10 @@ def test_stream_region_verification_precedes_status_and_restore(monkeypatch, ver
 
 
 @pytest.mark.parametrize("erase_fails", [False, True])
-def test_flm_erase_range_preserves_primary_error(erase_fails):
+def test_flm_erase_range_preserves_primary_error(erase_fails, monkeypatch):
+    events = []
+    monkeypatch.setattr(ops.diaglog, "log",
+                        lambda event, **fields: events.append((event, fields)))
     def erase(addr, length):
         if erase_fails:
             raise ValueError("erase failed")
@@ -626,6 +629,8 @@ def test_flm_erase_range_preserves_primary_error(erase_fails):
     with pytest.raises(ValueError if erase_fails else RuntimeError,
                        match="erase failed" if erase_fails else "uninit failed"):
         ops._flm_erase_range(fl, 0x1000, 4)
+    if erase_fails:
+        assert events == [("uninit_err", {"fnc": 1, "err": "uninit_failed"})]
 
 
 @pytest.mark.parametrize("retry_fails", [False, True])
