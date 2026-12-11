@@ -124,19 +124,6 @@ class TestExecWithFakeRunner:
 
 
 class TestDutOps:
-    def test_flash_stream_cmd(self):
-        cmd = Pod._flash_stream_cmd(0x1000, 4096, 3333, True)
-        assert "flash_stream" in cmd
-        assert "4096" in cmd and "4096" in cmd
-        assert "port=3333" in cmd
-        assert "verify=True" in cmd
-        # addr is rendered as the decimal of 0x1000
-        assert str(0x1000) in cmd
-        assert "verify_region=None" in cmd
-        cmd = Pod._flash_stream_cmd(0x1000, 4096, 3333, True,
-                                    verify_region=(0x1000, 4096, 123))
-        assert "verify_region=(4096, 4096, 123)" in cmd
-
     def test_reset_dut_invokes_reset(self, pod_fake, fake_runner):
         fake_runner.return_value = MagicMock(
             stdout="{'ok': True, 'mode': 'sysreset'}\n", returncode=0)
@@ -768,7 +755,11 @@ class TestUsbipConflictGate:
         # resolution: stand in for an already-installed algorithm so
         # flash_dut/erase_dut do not go looking for a pack.
         monkeypatch.setattr(_Pod, "ensure_flm_algo",
-                            lambda self, **kw: {"installed": True})
+                            lambda self, **kw: {"installed": True,
+                                               "page_size": 256,
+                                               "page_buffer": 256,
+                                               "timeout_prog_ms": None,
+                                               "timeout_erase_ms": None})
 
         def _fake_exec(code, **kw):
             if "holders" in code and "evict" in code:
@@ -858,9 +849,8 @@ class TestUsbipConflictGate:
         # flash_dut call already decided go/no-go, and a second gate check
         # would either re-refuse a forced bump or log a duplicate eviction.
         p, evicted = self._pod(monkeypatch, held_by_other=True)
-        monkeypatch.setattr(p, "_stream_region",
-                            lambda cmd, payload, size, port:
-                                {"ok": True, "addr": 0, "bytes": size, "err": None})
+        monkeypatch.setattr(p, "_flash_image",
+                            lambda *args: {"ok": True, "bytes": 16, "err": None})
         image = tmp_path / "fw.bin"
         image.write_bytes(b"\x00" * 16)
         result = p.flash_dut(str(image), mass_erase=True, force=True, verify=False)
@@ -869,139 +859,456 @@ class TestUsbipConflictGate:
         assert len(evicted) == 1      # exactly one eviction log, not two
 
 
-class TestFlashDutUsesFlm:
-    """flash_dut/_flash_dut_elf always resolve and install the DUT's CMSIS
-    algorithm before flashing or erasing (see ensure_flm_algo); there is no
-    other flash backend to thread through."""
+class TestFlashImage:
+    """Exercise the real sector plan against a socket-level flash model."""
 
-    def _make_elf_pod(self, monkeypatch, fake_runner):
-        """Pod with ELF geometry declared and elf_loader stubbed out."""
-        import pod.elf_loader as el
-        import pod.usbip as u
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: True)
-        monkeypatch.setattr(el, "parse_load_segments",
-                            lambda path, ranges: [(0x0, b"\xaa" * 8, "flash")])
-        p = Pod(addr4="10.0.0.1", runner=fake_runner)
-        p._elf_flash_ranges = [(0x0, 0x100000)]
-        return p
+    def _run(self, monkeypatch, segments, geometry, ranges=None, *,
+             verify=True, mass_erase=False, fail=None, image=None, target=None,
+             selections=None):
+        import socket
+        import struct
+        import zlib
 
-    def test_elf_flash_resolves_the_algorithm_before_streaming(
-            self, monkeypatch, fake_runner):
-        p = self._make_elf_pod(monkeypatch, fake_runner)
-        seen = {}
-        monkeypatch.setattr(
-            p, "ensure_flm_algo",
-            lambda **kw: seen.update(kw) or {"installed": True})
-        monkeypatch.setattr(
-            p, "_stream_region",
-            lambda cmd, payload, size, port: {
-                "ok": True, "addr": 0, "bytes": size,
-                "verify_crc": __import__("zlib").crc32(payload)})
-
-        result = p.flash_dut("fake.elf")
-        assert result["ok"]
-        assert result["segments"][0]["verify"]["crc"] == __import__("zlib").crc32(b"\xaa" * 8)
-
-        assert seen.get("addr") == 0x0
-
-    def test_elf_mass_erase_happens_before_segments_stream(
-            self, monkeypatch, fake_runner):
-        # mass_erase=True on an ELF image must erase before any segment is
-        # streamed; capture ordering via a shared events list.
-        import pod.elf_loader as el
-        import pod.usbip as u
-
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: True)
-        monkeypatch.setattr(el, "parse_load_segments",
-                            lambda path, ranges: [(0x0, b"\xaa" * 8, "flash")])
-
-        p = Pod(addr4="10.0.0.1", runner=fake_runner)
-        p._elf_flash_ranges = [(0x0, 0x100000)]
-        p._flm_installed = {"installed": True, "name": "fake"}
-
+        p = Pod(addr4="10.0.0.1")
+        host, device = socket.socketpair()
+        base = geometry["flash_base"]
+        original = bytes((i * 17 + 3) & 255 for i in range(geometry["flash_size"]))
+        memory = bytearray(original)
+        erased = []
         events = []
-        monkeypatch.setattr(
-            p, "_erase_all_on_pod",
-            lambda *a, **k: events.append("erase") or {"ok": True})
+        ram = {}
+        outcome = {"programmed": 0}
 
-        def _fake_stream(cmd, payload, size, port):
-            events.append("stream")
-            return {"ok": True, "addr": 0, "bytes": size,
-                    "verify_crc": __import__("zlib").crc32(payload)}
+        def exact(n):
+            data = bytearray()
+            while len(data) < n:
+                block = device.recv(n - len(data))
+                if not block:
+                    raise EOFError()
+                data.extend(block)
+            return bytes(data)
 
-        monkeypatch.setattr(p, "_stream_region", _fake_stream)
+        def server():
+            try:
+                while True:
+                    op, addr, size, arg = struct.unpack("<BIII", exact(13))
+                    events.append(op)
+                    offset = addr - base
+                    if op == 1:
+                        device.sendall(b"\0")
+                        if fail == "short_read":
+                            device.sendall(memory[offset:offset + size // 2])
+                            break
+                        device.sendall(memory[offset:offset + size] + b"\0")
+                    elif op == 2:
+                        erased.append((addr, size))
+                        memory[offset:offset + size] = b"\xff" * size
+                        if (fail == "erase_disconnect" or
+                                (fail == "second_sector" and len(erased) == 2)):
+                            break
+                        device.sendall(b"\0")
+                        data = bytearray()
+                        while len(data) < size:
+                            chunk = exact(min(4096, size - len(data)))
+                            data.extend(chunk)
+                            if fail == "program" or (fail == "partial_program" and
+                                                     len(data) > 4096):
+                                device.sendall(b"\1")
+                                return
+                            outcome["programmed"] += len(chunk)
+                            device.sendall(b"\0")
+                            if fail in ("staged_disconnect", "both_errors"):
+                                exact(min(4096, size - len(data)))
+                                return
+                        memory[offset:offset + size] = data
+                        if fail == "verify":
+                            device.sendall(b"\1")
+                            break
+                        assert zlib.crc32(data) == arg
+                        device.sendall(b"\0")
+                    elif op == 3:
+                        memory[:] = b"\xff" * len(memory)
+                        if fail == "mass_disconnect":
+                            break
+                        device.sendall(b"\0")
+                    elif op == 4:
+                        device.sendall(b"\0")
+                        data = bytearray()
+                        while len(data) < size:
+                            chunk = exact(min(4096, size - len(data)))
+                            if fail == "ram_program" and len(data) >= 4096:
+                                device.sendall(b"\1")
+                                return
+                            data.extend(chunk)
+                            outcome["programmed"] += len(chunk)
+                            ram[addr] = bytes(data)
+                            device.sendall(b"\0")
+                        ram[addr] = bytes(data)
+                    elif op == 5:
+                        device.sendall(b"\0")
+                        outcome["ok"] = True
+                        return
+            except (EOFError, OSError):
+                pass
+            finally:
+                device.close()
+                outcome.setdefault("ok", False)
 
-        p.flash_dut("fake.elf", mass_erase=True)
+        def execute(_cmd):
+            if fail == "old_pod":
+                device.close()
+                raise AttributeError("module has no attribute 'flash_image_stream'")
+            server()
+            if fail in ("staged_disconnect", "both_errors", "mass_disconnect"):
+                raise RuntimeError("worker connection lost")
+            result = {"ok": outcome["ok"],
+                      "err": None if outcome["ok"] else "transaction failed",
+                      "state": {"halted": True, "swd": "ok"}}
+            result["programmed"] = outcome["programmed"]
+            if fail == "second_sector":
+                result.update(cleanup_error="halt failed",
+                              cleanup_errors=["uninit failed", "halt failed"],
+                              ram_halt="in_place",
+                              state={"halted": None, "swd": "error"})
+            return repr(result)
 
-        assert events == ["erase", "stream"]
+        monkeypatch.setattr(p, "_exec_guarded", execute)
+        monkeypatch.setattr(p, "_connect_worker_stream", lambda *args: host)
+        if image is None:
+            result = p._flash_image(segments, geometry, ranges, 3333, verify,
+                                    mass_erase, True)
+        else:
+            p._elf_flash_ranges = ranges
+            monkeypatch.setattr(p, "_guard_live_attach", lambda *a, **kw: None)
+            def ensure(**kwargs):
+                if selections is not None:
+                    selections.append(kwargs)
+                return dict(geometry, page_buffer=geometry["page_size"],
+                            timeout_prog_ms=None, timeout_erase_ms=None)
+            monkeypatch.setattr(p, "ensure_flm_algo", ensure)
+            result = p.flash_dut(str(image), target=target, verify=verify,
+                                 mass_erase=mass_erase, capture_log=False)
+        return result, memory, original, erased, events, ram
 
-    def test_elf_first_segment_failure_keeps_partial_progress(
-            self, monkeypatch, fake_runner):
-        # A failing first flash segment must not report bytes: 0 and hide the
-        # sectors it already erased and programmed.
-        import pod.elf_loader as el
-        import pod.usbip as u
+    @pytest.mark.parametrize("stage", ["read", "erase", "program", "mass"])
+    def test_blackhole_times_out_and_reaps_worker(self, monkeypatch, stage):
+        import socket
+        import threading
+        import pod.client as client
 
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: True)
-        monkeypatch.setattr(el, "parse_load_segments",
-                            lambda path, ranges: [(0x0, b"\xaa" * 8, "flash")])
-        p = Pod(addr4="10.0.0.1", runner=fake_runner)
-        p._elf_flash_ranges = [(0x0, 0x100000)]
-        p._flm_installed = {"installed": True, "name": "fake"}
-        monkeypatch.setattr(p, "_flash_region_chunked", lambda *a, **k: {
-            "ok": False, "addr": 0, "bytes": 4, "err": "boom",
-            "erased": [[0, 0x1000]], "state": {"halted": True, "swd": "ok"}})
+        started = threading.Event()
+        stopped = threading.Event()
+        class Process:
+            returncode = None
+            def communicate(self):
+                started.set()
+                stopped.wait()
+                return "", "terminated"
+            def poll(self):
+                return self.returncode
+            def terminate(self):
+                self.returncode = -15
+                stopped.set()
+            def kill(self):
+                self.returncode = -9
+                stopped.set()
 
-        r = p.flash_dut("fake.elf")
+        process = Process()
+        class Blackhole:
+            def __init__(self):
+                self.timeouts = []
+                self.reads = 0
+                self.closed = False
+            def settimeout(self, value):
+                self.timeouts.append(value)
+            def sendall(self, data):
+                pass
+            def recv(self, size):
+                self.reads += 1
+                if stage in ("read", "program") and self.reads == 1:
+                    return b"\0"
+                raise socket.timeout("blackholed")
+            def recv_into(self, view):
+                raise socket.timeout("blackholed")
+            def close(self):
+                self.closed = True
 
-        assert r["ok"] is False
-        assert r["bytes"] == 4
-        assert r["erased"] == [[0, 0x1000]]
-        assert r["state"]["halted"] is True
+        sock = Blackhole()
+        p = Pod(addr4="10.0.0.1")
+        monkeypatch.setattr(client._subprocess, "Popen", lambda *a, **kw: process)
+        monkeypatch.setattr(client, "_FLASH_WORKER_GRACE_S", 0)
+        monkeypatch.setattr(client, "_FLASH_WORKER_STOP_S", 1)
+        def connect(*args):
+            assert started.wait(1)
+            return sock
+        monkeypatch.setattr(p, "_connect_worker_stream", connect)
+        geometry = {"flash_base": 0, "flash_size": 0x2000,
+                    "page_size": 256, "sectors": [(0, 0x1000)],
+                    "timeout_erase_ms": 75000, "timeout_prog_ms": 12000}
+        payload = b"x" if stage == "read" else b"x" * 0x1000
+        result = p._flash_image([(0, payload, "flash")], geometry,
+                                None, 3333, True, stage == "mass", False)
+        assert not result["ok"] and "blackholed" in result["err"]
+        assert result["state"] == {"halted": None, "swd": "unknown"}
+        assert result["in_flight"]["operation"] == (
+            "mass_erase" if stage == "mass" else "read" if stage == "read" else "write")
+        assert sock.closed and stopped.is_set() and process.returncode == -15
+        assert "worker_cleanup_error" not in result
+        minimum = {"read": 47, "erase": 114, "program": 240, "mass": 189}[stage]
+        assert sock.timeouts[-1] > minimum
 
-    def test_flat_binary_target_reaches_flm_resolution(self, monkeypatch,
-                                                        fake_runner):
-        # Gap 7 of cmsis-flash-completion.md: flash_dut(target=...) used to be
-        # accepted and silently read nowhere. It belongs in the pack lookup.
-        import pod.usbip as u
-        import tempfile, os
+    @staticmethod
+    def _elf(path, segments):
+        import struct
+        ident = b"\x7fELF\x01\x01\x01" + b"\0" * 9
+        header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 40, 1, 0,
+                             52, 0, 0, 52, 32, len(segments), 0, 0, 0)
+        offset = 52 + 32 * len(segments)
+        headers = bytearray()
+        payload = bytearray()
+        for addr, data in segments:
+            headers.extend(struct.pack("<IIIIIIII", 1, offset, addr, addr,
+                                       len(data), len(data), 1, 1))
+            payload.extend(data)
+            offset += len(data)
+        path.write_bytes(header + headers + payload)
+        return path
 
-        monkeypatch.setattr(u, "ports", lambda: [])
-        p = Pod(addr4="10.0.0.1", runner=fake_runner)
-        seen = {}
-        monkeypatch.setattr(
-            p, "ensure_flm_algo",
-            lambda **kw: seen.update(kw) or {"installed": True})
-        monkeypatch.setattr(
-            p, "_flash_region_chunked",
-            lambda *a, **k: {"ok": True, "addr": 0, "bytes": 0, "err": None})
+    @pytest.mark.parametrize("verify", [True, False])
+    def test_old_pod_fails_before_mass_erase(self, monkeypatch, tmp_path, verify):
+        image = tmp_path / "fw.bin"
+        image.write_bytes(b"payload")
+        geometry = {"flash_base": 0, "flash_size": 0x1000, "page_size": 256,
+                    "sectors": [(0, 0x1000)]}
+        result, memory, original, erased, events, _ = self._run(
+            monkeypatch, [], geometry, image=image, verify=verify,
+            mass_erase=True, fail="old_pod")
+        assert not result["ok"]
+        assert "flash_image_stream" in result["worker_err"]
+        assert memory == original and not erased and not events
 
-        with tempfile.NamedTemporaryFile(delete=False) as f:
-            f.write(b"\x00" * 16)
-            tmp = f.name
-        try:
-            p.flash_dut(tmp, target="STM32F407VG")
-        finally:
-            os.unlink(tmp)
+    @pytest.mark.parametrize("verify", [True, False])
+    @pytest.mark.parametrize("fail", [None, "verify"])
+    def test_public_binary_results_and_target_selection(
+            self, monkeypatch, tmp_path, verify, fail):
+        if not verify and fail:
+            pytest.skip("verification failure requires verification")
+        image = tmp_path / "fw.bin"
+        image.write_bytes(b"payload")
+        geometry = {"flash_base": 0, "flash_size": 0x1000, "page_size": 256,
+                    "sectors": [(0, 0x1000)]}
+        selections = []
+        result, memory, original, erased, _, _ = self._run(
+            monkeypatch, [], geometry, image=image, verify=verify, fail=fail,
+            target="chosen-device", selections=selections)
+        assert selections[0]["device"] == "chosen-device"
+        assert memory[:7] == b"payload" and memory[7:] == original[7:]
+        assert erased == [(0, 0x1000)]
+        assert result["addr"] == 0 and result["bytes"] == 7
+        assert result["ok"] is (fail is None)
+        if fail:
+            assert result["erased"] == [[0, 0x1000]]
+            assert result["programmed"] == 0x1000 and result["err"]
+        else:
+            assert ("verify" in result) is verify
 
-        assert seen.get("device") == "STM32F407VG"
+    @pytest.mark.parametrize("fail", [None, "ram_program"])
+    def test_public_mixed_elf_and_target_selection(self, monkeypatch, tmp_path, fail):
+        flash, ram_data = b"firmware", b"r" * 5000
+        image = self._elf(tmp_path / "fw.elf",
+                          [(0x100, flash), (0x20000000, ram_data)])
+        geometry = {"flash_base": 0, "flash_size": 0x1000, "page_size": 256,
+                    "sectors": [(0, 0x1000)]}
+        selections = []
+        result, memory, original, erased, events, ram = self._run(
+            monkeypatch, [], geometry, [(0, 0x1000)], image=image, fail=fail,
+            target="chosen-device", selections=selections)
+        assert selections[0]["device"] == "chosen-device"
+        assert memory[:0x100] == original[:0x100]
+        assert memory[0x100:0x108] == flash and memory[0x108:] == original[0x108:]
+        assert erased == [(0, 0x1000)] and events.index(2) < events.index(4)
+        assert result["ok"] is (fail is None)
+        expected_ram = len(ram_data) if fail is None else 4096
+        assert ram[0x20000000] == ram_data[:expected_ram]
+        assert result["bytes"] == len(flash) + expected_ram
+        assert [s["ok"] for s in result["segments"]] == [True, fail is None]
+        assert [(s["lma"], s["region"]) for s in result["segments"]] == [
+            (0x100, "flash"), (0x20000000, "ram")]
 
-    def test_elf_target_reaches_flm_resolution(self, monkeypatch, fake_runner):
-        p = self._make_elf_pod(monkeypatch, fake_runner)
-        seen = {}
-        monkeypatch.setattr(
-            p, "ensure_flm_algo",
-            lambda **kw: seen.update(kw) or {"installed": True})
-        monkeypatch.setattr(
-            p, "_flash_dut_elf",
-            lambda *a, **k: {"ok": True, "segments": [], "bytes": 0, "err": None})
+    def test_shared_overlapping_segments_and_ram(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x4000, "page_size": 256,
+                    "sectors": [(0, 0x1000)]}
+        segments = [(20, b"abcdef", "flash"), (23, b"def", "flash"),
+                    (0x20000000, b"ram", "ram")]
+        result, memory, original, erased, events, ram = self._run(
+            monkeypatch, segments, geometry, [(0, 0x4000)])
+        expected = bytearray(original)
+        expected[20:26] = b"abcdef"
+        assert memory == expected
+        assert erased == [(0, 0x1000)]
+        assert result["ok"] and result["bytes"] == 12
+        assert [(s["lma"], s["region"], s["bytes"]) for s in result["segments"]] == [
+            (20, "flash", 6), (23, "flash", 3), (0x20000000, "ram", 3)]
+        assert ram == {0x20000000: b"ram"} and events[-2:] == [4, 5]
 
-        p.flash_dut("fake.elf", target="STM32F407VG")
+    def test_large_nonuniform_sector_and_mass_erase(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x24000, "page_size": 256,
+                    "sectors": [(0, 0x4000), (0x4000, 0x20000)]}
+        result, memory, original, erased, events, _ = self._run(
+            monkeypatch, [(0x10000, b"abc", "flash")], geometry)
+        assert result["ok"] and erased == [(0x4000, 0x20000)]
+        assert memory[:0x10000] == original[:0x10000]
+        assert memory[0x10000:0x10003] == b"abc"
+        assert memory[0x10003:] == original[0x10003:]
+        result, memory, _, _, events, _ = self._run(
+            monkeypatch, [(0x10000, b"abc", "flash")], geometry, mass_erase=True)
+        assert result["ok"] and events[0] == 3
+        assert memory[:0x10000] == b"\xff" * 0x10000
+        assert [0, 0x24000] in result["erased"]
 
-        assert seen.get("device") == "STM32F407VG"
+    @pytest.mark.parametrize("fail", ["short_read", "erase_disconnect", "program", "verify"])
+    def test_failure_never_reports_success(self, monkeypatch, fail):
+        geometry = {"flash_base": 0, "flash_size": 0x1000, "page_size": 256,
+                    "sectors": [(0, 0x1000)]}
+        result, _, _, erased, _, _ = self._run(
+            monkeypatch, [(2, b"data", "flash")], geometry, fail=fail,
+            verify=fail != "program")
+        assert not result["ok"]
+        assert erased == ([] if fail == "short_read" else [(0, 0x1000)])
+        assert result.get("erased", []) == ([] if fail == "short_read" else [[0, 0x1000]])
+
+    def test_mass_erase_disconnect_reports_entire_flash(self, monkeypatch):
+        geometry = {"flash_base": 0x10000, "flash_size": 0x2000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        result, memory, _, _, _, _ = self._run(
+            monkeypatch, [(0x10010, b"data", "flash")], geometry,
+            mass_erase=True, fail="mass_disconnect")
+        assert not result["ok"]
+        assert result["erased"] == [[0x10000, 0x12000]]
+        assert memory == b"\xff" * 0x2000
+        assert result["state"] == {"halted": None, "swd": "unknown"}
+
+    def test_staged_chunk_is_not_reported_as_programmed(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x4000,
+                    "page_size": 0x2000, "sectors": [(0, 0x4000)]}
+        result, _, _, _, _, _ = self._run(
+            monkeypatch, [(0, b"x" * 0x4000, "flash")], geometry,
+            fail="staged_disconnect")
+        assert not result["ok"] and result["bytes"] == 0
+        assert result["received"] == 4096
+        assert result["segments"][0]["bytes"] == 0
+        assert result["segments"][0]["received"] == 4096
+        assert result["state"] == {"halted": None, "swd": "unknown"}
+        assert result["in_flight"]["operation"] == "write"
+
+    def test_socket_and_worker_errors_are_both_reported(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x2000,
+                    "page_size": 0x2000, "sectors": [(0, 0x2000)]}
+        result, _, _, _, _, _ = self._run(
+            monkeypatch, [(0, b"x" * 0x2000, "flash")], geometry,
+            fail="both_errors")
+        assert not result["ok"]
+        assert result["err"] and result["err"] != "worker connection lost"
+        assert result["worker_err"] == "worker connection lost"
+
+    def test_completed_segment_survives_later_failure(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x2000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        result, _, _, _, _, _ = self._run(
+            monkeypatch, [(4, b"first", "flash"), (0x1004, b"second", "flash")],
+            geometry, fail="second_sector")
+        assert not result["ok"]
+        assert [s["ok"] for s in result["segments"]] == [True, False]
+        assert result["cleanup_error"] == "halt failed"
+        assert result["cleanup_errors"] == ["uninit failed", "halt failed"]
+        assert result["ram_halt"] == "in_place"
+        assert result["state"]["halted"] is None
+        assert result["pod_err"] == "transaction failed"
+
+    def test_verify_failure_reports_programmed_source_bytes(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x2000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        result, _, _, _, _, _ = self._run(
+            monkeypatch, [(0x100, b"payload", "flash")], geometry, fail="verify")
+        assert not result["ok"] and result["bytes"] == 7
+        assert result["programmed"] == 0x1000
+        assert result["segments"][0]["bytes"] == 7
+        assert not result["segments"][0]["ok"]
+
+    def test_partial_program_maps_physical_prefix_to_source(self, monkeypatch):
+        geometry = {"flash_base": 0, "flash_size": 0x2000,
+                    "page_size": 256, "sectors": [(0, 0x2000)]}
+        segments = [(0x800, b"x" * 0x1000, "flash"),
+                    (0x1800, b"tail", "flash")]
+        result, _, _, _, _, _ = self._run(
+            monkeypatch, segments, geometry, fail="partial_program")
+        assert not result["ok"] and result["programmed"] == 0x1000
+        assert result["bytes"] == 0x800
+        assert [s["bytes"] for s in result["segments"]] == [0x800, 0]
+        assert not any(s["ok"] for s in result["segments"])
+
+    @pytest.mark.parametrize("capacity", [None, 128])
+    def test_missing_or_small_buffer_fails_before_transaction(
+            self, monkeypatch, tmp_path, capacity):
+        image = tmp_path / "image.bin"
+        image.write_bytes(b"data")
+        p = Pod(addr4="10.0.0.1")
+        monkeypatch.setattr(p, "_guard_live_attach", lambda *a, **kw: None)
+        calls = []
+        def ensure(**kwargs):
+            calls.append(kwargs)
+            return {"page_size": 256, "page_buffer": capacity,
+                    "timeout_prog_ms": None, "timeout_erase_ms": None}
+        monkeypatch.setattr(p, "ensure_flm_algo", ensure)
+        monkeypatch.setattr(p, "_flash_image",
+                            lambda *a: pytest.fail("transaction must not start"))
+        with pytest.raises(ValueError, match="page_buffer.*page_size"):
+            p.flash_dut(str(image), mass_erase=True, capture_log=False)
+        assert len(calls) == (2 if capacity is None else 1)
+        if capacity is None:
+            assert calls[1]["force"] is True
+
+    def test_old_algorithm_is_reinstalled_with_page_buffer(self, monkeypatch, tmp_path):
+        image = tmp_path / "image.bin"
+        image.write_bytes(b"data")
+        p = Pod(addr4="10.0.0.1")
+        monkeypatch.setattr(p, "_guard_live_attach", lambda *a, **kw: None)
+        calls = []
+        def ensure(**kwargs):
+            calls.append(kwargs)
+            if kwargs.get("force"):
+                return {"page_size": 256, "page_buffer": 256,
+                        "timeout_prog_ms": None, "timeout_erase_ms": None}
+            return {"page_size": 256}
+        monkeypatch.setattr(p, "ensure_flm_algo", ensure)
+        monkeypatch.setattr(p, "_flash_image",
+                            lambda *a: {"ok": True, "bytes": 4, "err": None})
+        assert p.flash_dut(str(image), capture_log=False)["ok"]
+        assert len(calls) == 2 and calls[1]["force"] is True
+
+    @pytest.mark.parametrize("address", [0x100, 0x20000000])
+    def test_conflicting_elf_rejected_before_any_device_access(
+            self, monkeypatch, tmp_path, address):
+        import struct
+
+        ident = b"\x7fELF\x01\x01\x01" + b"\0" * 9
+        header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 40, 1, 0,
+                             52, 0, 0, 52, 32, 2, 0, 0, 0)
+        ph1 = struct.pack("<IIIIIIII", 1, 116, address, address, 4, 4, 1, 1)
+        ph2 = struct.pack("<IIIIIIII", 1, 120, address + 2, address + 2,
+                          4, 4, 1, 1)
+        image = tmp_path / "conflicting.elf"
+        image.write_bytes(header + ph1 + ph2 + b"abcdWXYZ")
+        p = Pod(addr4="10.0.0.1")
+        p._elf_flash_ranges = [(0, 0x1000)]
+        def forbidden(*args, **kwargs):
+            pytest.fail("device operation before ELF validation")
+        monkeypatch.setattr(p, "_guard_live_attach", forbidden)
+        monkeypatch.setattr(p, "ensure_flm_algo", forbidden)
+        monkeypatch.setattr(p, "_flash_image", forbidden)
+        monkeypatch.setattr(p, "_erase_all_on_pod", forbidden)
+        with pytest.raises(ValueError):
+            p.flash_dut(str(image), mass_erase=True, capture_log=False)
 
 
 class TestRecoverDutRepl:
@@ -1077,64 +1384,6 @@ class TestRecoverDutRepl:
         assert "could not open" in res["err"]
 
 
-class TestFlashVerify:
-    @pytest.mark.parametrize("returned", [None, 0])
-    def test_binary_rejects_missing_or_bad_crc(self, monkeypatch, tmp_path, returned):
-        import pod.elf_loader as el
-        import pod.usbip as u
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: False)
-        img = tmp_path / "fw.bin"
-        img.write_bytes(b"\xa5" * 4096)
-        p = Pod(addr4="10.0.0.1")
-        monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {"installed": True})
-        monkeypatch.setattr(p, "flash_crc", lambda *a, **k: pytest.fail("post-reset CRC"))
-        def stream(cmd, payload, size, port):
-            result = {"ok": True, "bytes": size, "erase_start": 0,
-                      "erase_len": 4096}
-            if returned is not None:
-                result["verify_crc"] = returned
-            return result
-        monkeypatch.setattr(p, "_stream_region", stream)
-        res = p.flash_dut(str(img), capture_log=False)
-        assert not res["ok"]
-        assert "verify" in res["err"]
-        assert not res["verify"]["ok"]
-        assert res["bytes"] == 4096 and res["erased"] == [[0, 4096]]
-
-    @pytest.mark.parametrize("verify", [True, False])
-    def test_binary_success(self, monkeypatch, tmp_path, verify):
-        import zlib
-        import pod.elf_loader as el
-        import pod.usbip as u
-        monkeypatch.setattr(u, "ports", lambda: [])
-        monkeypatch.setattr(el, "is_elf", lambda path: False)
-        data = b"\xa5" * 4096
-        img = tmp_path / "fw.bin"
-        img.write_bytes(data)
-        p = Pod(addr4="10.0.0.1")
-        monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {"installed": True})
-        monkeypatch.setattr(p, "flash_crc", lambda *a, **k: pytest.fail("post-reset CRC"))
-        commands = []
-        def stream(cmd, payload, size, port):
-            commands.append(cmd)
-            return {"ok": True, "bytes": size, "verify_crc": zlib.crc32(payload)}
-        monkeypatch.setattr(p, "_stream_region", stream)
-        res = p.flash_dut(str(img), verify=verify, capture_log=False)
-        assert res["ok"]
-        assert ("verify_region=None" in commands[0]) is not verify
-        if verify:
-            assert res["verify"] == {"ok": True, "crc": zlib.crc32(data)}
-        else:
-            assert "verify" not in res
-
-    def test_empty_region_needs_no_device_operation(self):
-        p = Pod(address=ADDRESS, repl_port=PORT)
-        p._stream_region = lambda *a: pytest.fail("empty stream")
-        assert p._flash_region_chunked(0x1000, b"", 3333, True) == {
-            "ok": True, "addr": 0x1000, "bytes": 0,
-            "verify": {"ok": True, "crc": 0}}
-        assert "verify" not in p._flash_region_chunked(0x1000, b"", 3333, False)
 
 
 def _loopback_resolver():
@@ -1352,147 +1601,6 @@ class TestStreamConnectWindow:
         assert now[0] > STREAM_CONNECT_S
 
 
-class TestFlashChunking:
-    """<=64KB page-aligned sub-flashes (task #35): _flash_region_chunked splits a
-    large region so no single flash op starves the pod loop, with boundaries on
-    absolute 64KB multiples so no two sub-flashes share a flash page."""
-
-    def _chunk_pod(self):
-        p = Pod(address=ADDRESS, repl_port=PORT)
-        subs = []
-
-        regions = []
-        def fake_cmd(a, n, port, verify, caller=None, verify_region=None):
-            subs.append((a, n))
-            regions.append(verify_region)
-            return verify_region
-
-        p._flash_stream_cmd = fake_cmd
-        p._stream_region = lambda cmd, payload, size, port: {
-            "ok": True, "addr": 0, "bytes": size,
-            "verify_crc": cmd[2] if cmd is not None else None}
-        p._regions = regions
-        p._subs = subs
-        return p
-
-    def test_small_region_single_subflash(self):
-        p = self._chunk_pod()
-        r = p._flash_region_chunked(0x0, b"\x00" * 4096, 3333, True)
-        assert r["ok"] is True
-        assert p._subs == [(0x0, 4096)]
-
-    def test_large_aligned_region_splits_at_64k(self):
-        p = self._chunk_pod()
-        data = b"\x00" * (150 * 1024)
-        r = p._flash_region_chunked(0x0, data, 3333, True)
-        assert r["ok"] is True
-        assert p._subs == [(0x0, 65536), (0x10000, 65536), (0x20000, 22528)]
-        assert all(n <= 64 * 1024 for _, n in p._subs)
-        assert all(a % (64 * 1024) == 0 for a, _ in p._subs)
-
-    def test_unaligned_start_boundaries_stay_64k_aligned(self):
-        p = self._chunk_pod()
-        data = b"\x00" * (80 * 1024)
-        start = 0x1000
-        r = p._flash_region_chunked(start, data, 3333, True)
-        assert r["ok"] is True
-        # first sub-flash runs only to the next 64KB boundary
-        assert p._subs[0] == (0x1000, 0x10000 - 0x1000)
-        assert all(n <= 64 * 1024 for _, n in p._subs)
-        for a, _ in p._subs[1:]:
-            assert a % (64 * 1024) == 0          # no shared page at a boundary
-        # sub-flashes tile [start, start+len) exactly, no gap/overlap
-        pos = start
-        for a, n in p._subs:
-            assert a == pos
-            pos += n
-        assert pos == start + len(data)
-    @pytest.mark.parametrize("verify", [True, False])
-    def test_old_pod_rejects_first_subflash_before_programming(self, verify):
-        from types import SimpleNamespace
-
-        p = Pod(address=ADDRESS, repl_port=PORT)
-        started = []
-        commands = []
-
-        def old_flash_stream(addr, total, port=3333, verify=True, caller=None):
-            started.append(addr)
-            return {"ok": True, "programmed": total}
-
-        def stream(cmd, payload, size, port):
-            commands.append(cmd)
-            try:
-                exec(cmd.split(";", 1)[1],
-                     {"o": SimpleNamespace(flash_stream=old_flash_stream)})
-            except TypeError as exc:
-                return {"ok": False, "err": str(exc)}
-            return {"ok": True, "programmed": size}
-
-        p._stream_region = stream
-        result = p._flash_region_chunked(0, b"x" * 70000, 3333, verify)
-        assert not result["ok"]
-        assert "verify_region" in result["err"]
-        assert result["bytes"] == 0
-        assert len(commands) == 1
-        assert started == []
-
-
-    def test_subflash_failure_stops_and_names_addr(self):
-        p = self._chunk_pod()
-        calls = []
-
-        def failing_stream(cmd, payload, size, port):
-            calls.append(size)
-            return {"ok": len(calls) < 2, "err": "reset"}   # 2nd sub-flash fails
-
-        p._stream_region = failing_stream
-        r = p._flash_region_chunked(0x0, b"\x00" * (100 * 1024), 3333, True)
-        assert r["ok"] is False
-        assert "0x00010000" in r["err"]          # the failing sub-flash address
-
-    def test_failure_reports_partial_flash_damage(self):
-        # A failed first sub-flash that already erased sectors must not report
-        # zero change: bytes is the programmed count, erased names the range.
-        p = self._chunk_pod()
-        p._stream_region = lambda cmd, payload, size, port: {
-            "ok": False, "err": "TransferError", "erase_start": 0x6000c000,
-            "erase_len": 0x10000, "erase_complete": True, "programmed": 0x4000,
-            "state": {"halted": True, "swd": "ok"}}
-        r = p._flash_region_chunked(0x6000c000, b"\x00" * 0x10000, 3333, True)
-        assert r["ok"] is False
-        assert r["bytes"] == 0x4000
-        assert r["erased"] == [[0x6000c000, 0x6001c000]]
-        assert "erased 0x6000c000..0x6001c000, programmed 16384 bytes" in r["err"]
-        assert "left halted" in r["err"]
-
-    def test_verify_runs_once_over_whole_region(self):
-        import zlib
-        p = self._chunk_pod()
-        p.flash_crc = lambda *a, **k: pytest.fail("post-reset CRC")
-        data = b"\xaa" * (130 * 1024)
-        r = p._flash_region_chunked(0x1000, data, 3333, True)
-        crc = zlib.crc32(data)
-        assert r["ok"] is True
-        assert p._regions == [None, None, (0x1000, len(data), crc)]
-        assert r["verify"] == {"ok": True, "crc": crc}
-
-    def test_final_verification_failure_preserves_progress_and_state(self):
-        p = self._chunk_pod()
-        calls = []
-        def stream(cmd, payload, size, port):
-            calls.append(size)
-            if len(calls) == 1:
-                return {"ok": True, "programmed": size, "erase_start": 0,
-                        "erase_len": size}
-            return {"ok": False, "err": "CRC verify failed",
-                    "programmed": size, "erase_start": 65536,
-                    "erase_len": size, "state": {"halted": True, "swd": "ok"}}
-        p._stream_region = stream
-        r = p._flash_region_chunked(0, b"x" * 70000, 3333, True)
-        assert not r["ok"] and "verify" in r["err"]
-        assert r["bytes"] == 70000
-        assert r["erased"] == [[0, 65536], [65536, 70000]]
-        assert r["state"]["halted"]
 
 
 class TestAmpremoteResolution:

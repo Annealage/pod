@@ -15,7 +15,7 @@ import socket
 import time
 from typing import Callable, Optional
 
-from pod import cmsis_pack, locks
+from pod import cmsis_pack, elf_loader, locks
 from pod.backend import (DEFAULT_HOLD_MS, DebugBackend, check_hold_ms,
                          check_write_protect)
 
@@ -300,10 +300,12 @@ class PyocdBackend(DebugBackend):
                   addr: int = 0, verify: bool = True, port: int = 3333,
                   keep_attached: bool = False, mass_erase: bool = False,
                   force: bool = False, capture_log: bool = True) -> dict:
-        if target and target != self.target_family:
-            self.target_family = target
         with open(image, "rb") as f:
             is_elf = f.read(4) == _ELF_MAGIC
+        if is_elf:
+            elf_loader.parse_load_segments(image, [])
+        if target and target != self.target_family:
+            self.target_family = target
         base = addr or self.flash_base
         if not is_elf and base is None:
             raise ValueError("a flat binary needs addr or a declared dut flash_base")

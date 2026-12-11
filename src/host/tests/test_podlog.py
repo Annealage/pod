@@ -292,9 +292,14 @@ class TestPodWiring:
     def _flash_pod(self, monkeypatch, tmp_path, flash_result):
         p = Pod(addr4="10.0.0.1")
         monkeypatch.setattr(p, "_guard_live_attach", lambda keep, force=False: None)
-        monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {})
-        monkeypatch.setattr(p, "_flash_region_chunked",
-                            lambda addr, data, port, verify: dict(flash_result))
+        monkeypatch.setattr(p, "ensure_flm_algo", lambda **kw: {
+            "flash_base": 0, "flash_size": 0x10000, "page_size": 256,
+            "page_buffer": 256, "sectors": [(0, 0x1000)],
+            "timeout_prog_ms": None, "timeout_erase_ms": None,
+        })
+        monkeypatch.setattr(p, "_flash_image",
+                            lambda segments, geometry, flash_ranges, port, verify,
+                            mass_erase, elf: dict(flash_result))
         image = tmp_path / "fw.bin"
         image.write_bytes(b"\x00" * 16)
         return p, str(image)
@@ -353,10 +358,10 @@ class TestPodWiring:
     def test_exception_propagates_and_the_capture_is_closed(self, monkeypatch, tmp_path):
         p, image = self._flash_pod(monkeypatch, tmp_path, {"ok": True})
 
-        def boom(addr, data, port, verify):
+        def boom(segments, geometry, flash_ranges, port, verify, mass_erase, elf):
             raise ValueError("bad image")
 
-        monkeypatch.setattr(p, "_flash_region_chunked", boom)
+        monkeypatch.setattr(p, "_flash_image", boom)
         stub = StubCapture(tmp_path / "x.log", [])
         self._inject(monkeypatch, p, stub)
         with pytest.raises(ValueError, match="bad image"):

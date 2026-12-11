@@ -142,13 +142,26 @@ The registry lives at `~/.config/pod/pods.json` (override with `POD_CONFIG_DIR`)
 pod discover                                  # find the pod on the network
 pod register lab1 --address 192.168.0.121     # label it
 pod info lab1
-pod dut flash lab1 firmware.bin --addr 0x0        # stream-flash the DUT over Wi-Fi
+pod dut flash lab1 firmware.elf                  # stream-flash the DUT over Wi-Fi
 pod dut reset lab1 --mode sysreset                # reset and run
 pod exec lab1 "import machine; print(machine.freq())"
 ```
 
-`flash` streams the image straight into pod RAM and programs the DUT over SWD;
-nothing is written to the pod filesystem. `--addr` accepts decimal or `0x` hex.
+For a pod-connected DUT, `flash` uses the installed CMSIS flash algorithm's
+erase-sector map for ELF and flat binary images. ELF load addresses come from
+the image; use `--addr` (decimal or `0x` hex) for a flat binary. Each touched
+sector is erased and programmed once, preserving existing bytes in partial
+sectors and gaps between image ranges. With verification enabled, the complete
+resulting sectors are verified. Nothing is written to the pod filesystem.
+ELF segments may overlap only where their bytes agree; conflicting overlaps are
+rejected before flashing.
+
+The target stays halted throughout the transaction and is reset and resumed on
+success. After an erase attempt, a failure leaves it halted when SWD permits;
+the result reports attempted or possibly changed ranges and the target state
+when known. A lost connection can leave the target state unknown. This does not
+make flashing atomic against power loss. An explicit mass erase, including
+`pod dut erase`, discards existing flash data.
 
 While `flash` and `erase` run, the pod's debug log is captured to a file under `$ANNEALAGE_POD_LOG_DIR` (default `~/.cache/annealage-pod/logs`) and returned as `log_file`; a failed result also carries `log_tail`, the last 40 log lines. `--no-log` skips the capture. `pod log <label>` reads the log directly (see `../../docs/pod/debug-stack.md`, "Debug log (host side)").
 

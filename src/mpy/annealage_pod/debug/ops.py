@@ -178,6 +178,9 @@ def flm_algo_info():
         "flash_base": a["flash_base"],
         "flash_size": a["flash_size"],
         "page_size": a["page_size"],
+        "page_buffer": a.get("page_buffer"),
+        "timeout_prog_ms": a.get("timeout_prog_ms"),
+        "timeout_erase_ms": a.get("timeout_erase_ms"),
         "sectors": a.get("sectors"),
         "erase_all": "pc_eraseAll" in a,
     }
@@ -625,6 +628,66 @@ def flash_stream(addr, total_len, port=3333, chunk=4096, clkdiv=swd_pio.DEFAULT_
     prog["err"] = err
     prog["state"] = state
     return prog
+
+
+@_guarded('flash_image_stream')
+def flash_image_stream(port=3333, verify=True, flash_ranges=None):
+    """Run a sector-safe image transaction, retaining the socket through restore."""
+    import socket
+    from . import flash_transaction
+
+    _check_flm_installed()
+    dp, ap, cm = _ensure(under_reset=True)
+    fl = _require_flm()
+    progress = {"erased": [], "programmed": 0, "received": 0, "ram": False,
+                "ram_modified": False, "ram_halt": None, "cleanup_errors": []}
+    err = _INTERRUPTED
+    state = {"halted": False, "swd": "ok"}
+    cleanup_error = None
+    srv = None
+    cl = None
+    try:
+        srv = socket.socket(socket.AF_INET6)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("::", port))
+        srv.listen(1)
+        cl, _ = netutil.accept(srv, 30)
+        _flm_begin(fl)
+        flash_transaction.run(cl, fl, ap, cm, flash_ranges, verify, progress)
+        if progress["ram"]:
+            cm.resume()
+        else:
+            _flm_restore(cm)
+        err = None
+        netutil.send_all(cl, b"\x00", timeout_s=5)
+    except BaseException as e:
+        err = repr(e)
+        diaglog.exc("flash_image_stream_exc", e)
+        try:
+            if (progress["erased"] or progress["ram_modified"] or
+                    progress["ram_halt"] == "in_place"):
+                cm.halt()
+                state["halted"] = True
+            else:
+                _flm_restore(cm)
+        except BaseException as cleanup_exc:
+            cleanup_error = repr(cleanup_exc)
+            progress["cleanup_errors"].append(cleanup_error)
+            state["halted"] = None
+            state["swd"] = cleanup_error
+        if cl is not None:
+            try:
+                netutil.send_all(cl, b"\x01", timeout_s=5)
+            except Exception:
+                pass
+    finally:
+        if cl is not None:
+            cl.close()
+        if srv is not None:
+            srv.close()
+    progress.update({"ok": err is None, "bytes": progress["programmed"],
+                     "err": err, "cleanup_error": cleanup_error, "state": state})
+    return progress
 
 
 @_guarded('erase_all')

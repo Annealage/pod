@@ -369,3 +369,49 @@ def test_reset_and_halt_raises_when_the_core_cannot_be_halted(swd_dap, ticking):
     ap.write32 = lambda addr, value: None
     with pytest.raises(swd_dap.TransferError):
         swd_dap.CortexM(ap).reset_and_halt(catch_ms=20)
+
+
+@pytest.mark.parametrize("method", ["sysreset", "reset_and_halt"])
+@pytest.mark.parametrize("failure", [None, "write", "reconnect"])
+def test_reset_diagnostics_bracket_write_and_reconnect(
+        swd_dap, ticking, monkeypatch, method, failure):
+    events = []
+    error = RuntimeError("link failure")
+    ap = _ResetAP(swd_dap, catches=True, clock=ticking)
+    write32 = ap.write32
+
+    def write(addr, value):
+        if addr == swd_dap.AIRCR:
+            events.append(("write", addr, value))
+            if failure == "write":
+                raise error
+        write32(addr, value)
+
+    def reconnect():
+        events.append(("reconnect",))
+        if failure == "reconnect":
+            raise error
+
+    monkeypatch.setattr(ap, "write32", write)
+    monkeypatch.setattr(ap, "reconnect", reconnect)
+    monkeypatch.setattr(swd_dap.diaglog, "log",
+                        lambda tag, **fields: events.append((tag, fields)))
+    reset = getattr(swd_dap.CortexM(ap), method)
+    if failure:
+        with pytest.raises(RuntimeError) as exc:
+            reset()
+        assert exc.value is error
+    else:
+        assert reset() is (True if method == "reset_and_halt" else None)
+
+    fields = {"path": method}
+    expected = [
+        ("sysreset_write_begin", fields),
+        ("write", swd_dap.AIRCR, swd_dap.AIRCR_VECTKEY | swd_dap.AIRCR_SYSRESETREQ),
+    ]
+    if failure != "write":
+        expected += [("sysreset_write_end", fields),
+                     ("sysreset_reconnect_begin", fields), ("reconnect",)]
+        if failure != "reconnect":
+            expected.append(("sysreset_reconnect_end", fields))
+    assert events == expected

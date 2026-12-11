@@ -168,6 +168,49 @@ class ElfFixtures:
         return elf
 
 
+class TestParseLoadSegmentsOverlaps:
+    """File-backed overlapping load ranges must agree at every address."""
+
+    @pytest.mark.parametrize(
+        "segments, address",
+        [
+            ([(0x1000, 4, 4, b"abcd"), (0x1002, 4, 4, b"cXef")], 0x1003),
+            ([(0x1000, 4, 4, b"abcd"), (0x1000, 4, 4, b"abXd")], 0x1002),
+            # A short intervening range must not hide the longer outer range.
+            ([(0x1000, 8, 8, b"abcdefgh"), (0x1001, 1, 1, b"b"),
+              (0x1005, 2, 2, b"fX")], 0x1006),
+            ([(0x2000, 4, 4, b"abcd"), (0x2002, 2, 2, b"cX")], 0x2003),
+        ],
+    )
+    def test_conflicting_loads_rejected(self, tmp_path, segments, address):
+        path = tmp_path / "overlap.elf"
+        path.write_bytes(ElfFixtures.minimal_elf_bytes(segments))
+        with pytest.raises(ValueError, match=rf"conflicting.*0x{address:x}"):
+            parse_load_segments(path, [(0x1000, 0x1100)])
+
+    def test_identical_nested_duplicate_and_adjacent_loads_preserve_order(self, tmp_path):
+        segments = [
+            (0x2004, 2, 2, b"ef"),
+            (0x1002, 2, 2, b"cd"),
+            (0x1000, 4, 8, b"abcd"),
+            (0x1000, 4, 4, b"abcd"),
+            (0x1004, 2, 2, b"XY"),
+            (0x2000, 6, 6, b"abcdef"),
+            (0x2002, 2, 2, b"cd"),
+        ]
+        path = tmp_path / "overlap.elf"
+        path.write_bytes(ElfFixtures.minimal_elf_bytes(segments))
+        assert parse_load_segments(path, [(0x1000, 0x1100)]) == [
+            (0x1000, b"abcd", "flash"),
+            (0x1000, b"abcd", "flash"),
+            (0x1002, b"cd", "flash"),
+            (0x1004, b"XY", "flash"),
+            (0x2004, b"ef", "ram"),
+            (0x2000, b"abcdef", "ram"),
+            (0x2002, b"cd", "ram"),
+        ]
+
+
 class TestParseLoadSegmentsSingleFlash:
     """Tests for a single PT_LOAD segment in flash."""
 

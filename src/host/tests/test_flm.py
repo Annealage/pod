@@ -209,6 +209,7 @@ def test_build_algo_layout():
 
     assert algo["flash_base"] == 0x08000000
     assert algo["page_size"] == 0x400
+    assert algo["page_buffer"] == 0x400
     assert algo["sectors"] == [(0x0, 0x4000), (0x10000, 0x10000)]
     assert algo["name"] == "TestDev"
 
@@ -270,11 +271,23 @@ def test_ram_needed_matches_the_built_layout():
     assert algo["begin_data"] + img.page_size == 0x20000000 + need
 
 
-def test_stack_and_page_buffer_are_configurable():
+@pytest.mark.parametrize("page_buffer", [0x400, 0x800])
+def test_stack_and_page_buffer_are_configurable(page_buffer):
     img = flm.parse_flm(_build_flm())
-    algo = img.build_algo(0x20000000, 0x10000, stack_size=0x800,
-                          page_buffer=0x200)
+    need = img.ram_needed(stack_size=0x800, page_buffer=page_buffer)
+    algo = img.build_algo(0x20000000, need, stack_size=0x800,
+                          page_buffer=page_buffer)
     assert algo["begin_stack"] == 0x20000058 + 0x800
+    assert algo["page_buffer"] == page_buffer
+    assert algo["begin_data"] + page_buffer == 0x20000000 + need
+
+
+@pytest.mark.parametrize("page_buffer", [0, -1, 0x3ff, 1024.0, "1024", True])
+def test_build_algo_rejects_invalid_page_buffer_before_layout(page_buffer):
+    img = flm.parse_flm(_build_flm())
+    # Invalid configuration takes precedence even over an invalid RAM region.
+    with pytest.raises(flm.FlmError, match="page_buffer.*page_size"):
+        img.build_algo(0x20000002, 0, page_buffer=page_buffer)
 
 
 def test_static_base_falls_back_when_there_is_no_prgdata():

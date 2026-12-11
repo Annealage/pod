@@ -30,6 +30,30 @@ def is_elf(path: str) -> bool:
     except OSError:
         return False
 
+def validate_nonconflicting(segments):
+    """Reject differing bytes at the same physical address in load segments.
+
+    segments contains (lma, data, region) entries. Region does not affect the
+    comparison: physical addresses must agree across all file-backed ranges.
+    """
+    ordered = sorted(segments, key=lambda segment: segment[0])
+    for i, (start, data, _) in enumerate(ordered):
+        end = start + len(data)
+        view = memoryview(data)
+        for j in range(i + 1, len(ordered)):
+            other_start, other_data, _ = ordered[j]
+            if other_start >= end:
+                break
+            overlap = min(end - other_start, len(other_data))
+            left = view[other_start - start:other_start - start + overlap]
+            right = memoryview(other_data)[:overlap]
+            if left != right:
+                for offset, (a, b) in enumerate(zip(left, right)):
+                    if a != b:
+                        raise ValueError(
+                            "ELF load segments have conflicting bytes at "
+                            "physical address 0x%x" % (other_start + offset))
+
 
 def parse_load_segments(path: str, flash_ranges) -> list:
     """Parse PT_LOAD segments from an ELF file and classify them by region.
@@ -52,8 +76,8 @@ def parse_load_segments(path: str, flash_ranges) -> list:
         their original ELF order.
 
     Raises:
-        ValueError: if a segment straddles a flash/RAM boundary (the segment
-            starts in one region and ends in another).
+        ValueError: if a segment straddles a flash/RAM boundary or load
+            segments contain conflicting bytes at the same physical address.
         ImportError: if pyelftools is not installed.
     """
     try:
@@ -104,5 +128,6 @@ def parse_load_segments(path: str, flash_ranges) -> list:
             else:
                 ram_segs.append((lma, data, "ram"))
 
+    validate_nonconflicting(flash_segs + ram_segs)
     flash_segs.sort(key=lambda s: s[0])
     return flash_segs + ram_segs

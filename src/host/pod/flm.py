@@ -117,10 +117,15 @@ class FlmImage:
         upload, the target addresses to run it at, and the device geometry.
 
         Raises:
-            FlmError: if the region cannot hold the blob, stack and page buffer.
+            FlmError: if the region cannot hold the blob, stack and page buffer,
+                or page_buffer is not an integer of at least page_size.
         """
         if page_buffer is None:
             page_buffer = self.page_size
+        if (not isinstance(page_buffer, int) or isinstance(page_buffer, bool)
+                or page_buffer < self.page_size):
+            raise FlmError("page_buffer must be an integer at least as large "
+                           "as page_size (%d)" % self.page_size)
         if ram_start % 4:
             raise FlmError("ram_start 0x%08x is not word-aligned" % ram_start)
 
@@ -158,6 +163,7 @@ class FlmImage:
             "flash_base": self.flash_base,
             "flash_size": self.flash_size,
             "page_size": self.page_size,
+            "page_buffer": page_buffer,
             "sectors": self.sectors,
             "erased_byte": self.device["erased_byte"],
             "timeout_prog_ms": self.device["timeout_prog_ms"] or None,

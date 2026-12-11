@@ -464,8 +464,12 @@ class CortexM:
         # core cannot be halted either way.
         self.ap.write32(DEMCR, DEMCR_TRCENA | DEMCR_VC_CORERESET)
         self.ap.write32(DHCSR, DBGKEY | C_DEBUGEN | C_HALT)
+        diaglog.log("sysreset_write_begin", path="reset_and_halt")
         self.ap.write32(AIRCR, AIRCR_VECTKEY | AIRCR_SYSRESETREQ)
+        diaglog.log("sysreset_write_end", path="reset_and_halt")
+        diaglog.log("sysreset_reconnect_begin", path="reset_and_halt")
         self.ap.reconnect()
+        diaglog.log("sysreset_reconnect_end", path="reset_and_halt")
         if self._wait_halt(catch_ms):
             # leave vector catch armed off again
             self.ap.write32(DEMCR, DEMCR_TRCENA)
@@ -484,8 +488,12 @@ class CortexM:
         raise TransferError("reset-and-halt failed (DHCSR=0x%08x)" % self.read_dhcsr())
 
     def sysreset(self):
+        diaglog.log("sysreset_write_begin", path="sysreset")
         self.ap.write32(AIRCR, AIRCR_VECTKEY | AIRCR_SYSRESETREQ)
+        diaglog.log("sysreset_write_end", path="sysreset")
+        diaglog.log("sysreset_reconnect_begin", path="sysreset")
         self.ap.reconnect()
+        diaglog.log("sysreset_reconnect_end", path="sysreset")
 
     def cpuid(self):
         return self.ap.read32(CPUID)

@@ -133,6 +133,8 @@ SWD_STICKY_RETRY_S = 8.0
 # How long a data-socket connect polls for a listener whose pod command is a
 # guarded op: that command may itself wait out the sticky window first.
 _GUARDED_CONNECT_S = SWD_STICKY_RETRY_S + STREAM_CONNECT_S
+_FLASH_WORKER_GRACE_S = 5.0
+_FLASH_WORKER_STOP_S = 2.0
 
 
 def _classify_exec_failure(stderr, stdout):
@@ -660,22 +662,6 @@ class Pod(DebugBackend):
     # ── DUT flash / reset / read (on-pod debug stack, workstream D) ───────
 
     @staticmethod
-    def _flash_stream_cmd(addr: int, total: int, port: int, verify: bool,
-                          caller=None, verify_region=None) -> str:
-        """Build the on-pod flash_stream invocation (pure, for testability).
-
-        caller feeds the pod-side SWD re-entrancy guard (ops._guarded); None
-        (the default, e.g. a direct call with no client wrapper) is never
-        gated, matching every other guarded-op command builder below.
-        """
-        # Require the new protocol on the first stream, before it can touch flash.
-        return (
-            "import annealage_pod.debug.ops as o;"
-            "print(o.flash_stream(%d, %d, port=%d, verify=%s, caller=%r, verify_region=%r))"
-            % (addr, total, port, bool(verify), caller, verify_region)
-        )
-
-    @staticmethod
     def _write_mem_stream_cmd(addr: int, total: int, port: int,
                               protect, caller=None) -> str:
         """Build the on-pod write_mem_stream invocation (pure, for testability)."""
@@ -697,7 +683,7 @@ class Pod(DebugBackend):
         )
 
     def _connect_worker_stream(self, port: int, worker, result: dict,
-                               what: str):
+                               what: str, join_on_failure: bool = True):
         """Connect to the data socket that `worker` (a thread running a
         guarded pod command) is bringing up on `port`.
 
@@ -705,13 +691,14 @@ class Pod(DebugBackend):
         listener exists, so polling runs while the worker is alive, for up to
         the sticky window plus the usual connect budget. Raises RuntimeError,
         carrying the worker's own failure when it has one, if no connection
-        was made; the worker is joined first.
+        was made. Transaction callers may defer the join for bounded cleanup.
         """
         sock = connect_stream(
             lambda: self._resolver.endpoint(port), alive=worker.is_alive,
             budget=_GUARDED_CONNECT_S, clock=self._now, sleep=self._pause)
         if sock is None:
-            worker.join()
+            if join_on_failure:
+                worker.join()
             exc = result.get("exc")
             detail = getattr(exc, "stderr", "") or ""
             raise RuntimeError(
@@ -1000,76 +987,6 @@ class Pod(DebugBackend):
         )
         return _last_dict(out)
 
-    # #35: a single flash_stream erase+program of a large region blocks the pod's
-    # single-core loop for seconds, starving cyw43 Wi-Fi RX until the TCP transfer
-    # resets (a ~420KB flash reproduces it; 64KB survives). Split a large region
-    # into <=64KB flashes - each a short op the loop recovers between - ending on
-    # absolute 64KB boundaries so no two sub-flashes share a flash page (their
-    # erases cannot wipe a neighbour's just-programmed data; 64KB is a multiple of
-    # every common flash page size).
-    _FLASH_STREAM_CHUNK = 64 * 1024
-
-    def _flash_region_chunked(self, addr: int, data: bytes, port: int,
-                              verify: bool) -> dict:
-        """Flash a region in <=64KB page-aligned sub-flashes (#35), verifying
-        the whole region during the final stream. Returns {ok, addr, bytes[,
-        verify, err, erased, state]}. bytes counts bytes actually programmed.
-        A sub-flash failure stops and names its address; erased lists the
-        [start, end) ranges whose erase was attempted (a failed erase may be
-        partial) and state is the pod's post-failure core/SWD report, so a
-        failed flash never hides flash that was already changed."""
-        import zlib
-
-        total = len(data)
-        source_crc = zlib.crc32(data) & 0xFFFFFFFF if verify else None
-        off = 0
-        programmed = 0
-        erased = []
-        while off < total:
-            sub_start = addr + off
-            boundary = ((sub_start // self._FLASH_STREAM_CHUNK) + 1) \
-                * self._FLASH_STREAM_CHUNK
-            sub_end = min(addr + total, boundary)
-            n = sub_end - sub_start
-            verify_region = ((addr, total, source_crc)
-                             if verify and sub_end == addr + total else None)
-            cmd = self._flash_stream_cmd(sub_start, n, port, verify,
-                                         caller=self.caller,
-                                         verify_region=verify_region)
-            sub = self._stream_region(cmd, data[off:off + n], n, port)
-            programmed += sub.get("programmed", n if sub.get("ok") else 0)
-            if sub.get("erase_start") is not None:
-                erased.append([sub["erase_start"],
-                               sub["erase_start"] + sub["erase_len"]])
-            if not sub.get("ok"):
-                state = sub.get("state") or {}
-                note = ""
-                if erased:
-                    note = "; erased 0x%08x..0x%08x, programmed %d bytes" % (
-                        erased[0][0], erased[-1][1], programmed)
-                if state.get("halted"):
-                    note += "; DUT left halted (dut_reset or re-flash)"
-                if state.get("swd", "ok") != "ok":
-                    note += "; SWD: %s" % state["swd"]
-                return {"ok": False, "addr": addr, "bytes": programmed,
-                        "erased": erased, "state": state,
-                        "err": "flash sub-chunk at 0x%08x failed: %s%s"
-                               % (sub_start, sub.get("err"), note)}
-            if verify_region is not None and sub.get("verify_crc") != source_crc:
-                actual = sub.get("verify_crc")
-                error = ("missing CRC" if actual is None else
-                         "crc mismatch: flash=%r source=0x%08x" % (actual, source_crc))
-                return {"ok": False, "addr": addr, "bytes": programmed,
-                        "erased": erased, "state": sub.get("state") or {},
-                        "verify": {"ok": False, "err": error,
-                                   "source_crc": source_crc},
-                        "err": "end-to-end verify: " + error}
-            off += n
-        result = {"ok": True, "addr": addr, "bytes": programmed}
-        if verify:
-            result["verify"] = {"ok": True, "crc": source_crc}
-        return result
-
     def flash_dut(self, image: str, target: Optional[str] = None,
                   addr: int = 0, verify: bool = True, port: int = 3333,
                   keep_attached: bool = False,
@@ -1077,34 +994,14 @@ class Pod(DebugBackend):
                   force: bool = False, capture_log: bool = True) -> dict:
         """Flash a firmware image to the DUT, streamed into pod RAM (no pod FS).
 
-        The pod runs a TCP receiver that double-buffers the image into two RAM
-        buffers (Wi-Fi fills one while SWD programs the other) and never writes
-        the image to its filesystem. The host starts that receiver over the REPL
-        and streams the file straight to it. Flashing runs the target's
-        CMSIS-pack flash algorithm (resolved and installed on the pod first if
-        it has none; see ensure_flm_algo).
-
-        With verify=True (default) each flash region is checked end-to-end before
-        the final sub-flash resets the target: the pod re-reads the whole region
-        and compares its CRC32 with the source. A verify failure makes the result
-        ok=False and names the region.
-
-        For ELF images (detected by the 4-byte magic, not extension):
-            - flash_ranges are derived from the DUT registry entry geometry
-              (flash_base and flash_size); geometry must be declared for an ELF.
-            - If mass_erase=True, ops.erase_all() is issued first (one REPL
-              round-trip), before any segment is streamed.
-            - Each flash segment is programmed via flash_stream (erase+program),
-              which erases ONLY that segment's covered pages: inter-segment gaps
-              and any region outside the segments (e.g. a settings/NVS partition)
-              are NOT erased. Use mass_erase=True for a clean-chip flash.
-            - Each RAM segment is written via write_mem_stream (MEM-AP, no erase).
-            - Returns {ok, segments:[...], bytes, err}; stops at the first failed
-              segment (err names it), leaving the earlier segments applied.
-            addr is ignored for ELF images.
-
-        For flat binaries (non-ELF): single-segment flash at addr. mass_erase
-        issues ops.erase_all() before streaming. Returns {ok, addr, bytes, err}.
+        Both ELF and flat binary images are programmed in one guarded
+        transaction using the installed algorithm's physical sector geometry.
+        Untouched bytes in each affected sector are preserved unless mass_erase
+        is explicitly requested. Verification covers each reconstructed sector.
+        ELF RAM segments are written after flash and the target resumes without
+        resetting them. Returns source-byte counts and ELF segment results.
+        ELF images require declared DUT flash ranges; addr applies only to flat
+        binaries.
 
         target names the CMSIS device to resolve the algorithm for (e.g.
         "nRF52840_xxAA"), overriding the registry's declared target_family for
@@ -1129,116 +1026,312 @@ class Pod(DebugBackend):
 
     def _flash_dut_run(self, image, target, addr, verify, port, keep_attached,
                        mass_erase, force) -> dict:
-        from pod.elf_loader import is_elf
+        from pod.elf_loader import is_elf, parse_load_segments
 
-        stolen = self._guard_live_attach(keep_attached, force=force)
-
-        if is_elf(image):
-            flash_ranges = getattr(self, "_elf_flash_ranges", None)
+        elf = is_elf(image)
+        flash_ranges = getattr(self, "_elf_flash_ranges", None)
+        if elf:
             if flash_ranges is None:
                 raise ValueError(
                     "DUT flash geometry (flash_base + flash_size) must be "
                     "declared in the registry dut block to flash an ELF image")
-            self.ensure_flm_algo(addr=flash_ranges[0][0], device=target)
-            result = self._flash_dut_elf(
-                image, flash_ranges=flash_ranges, port=port, verify=verify,
-                mass_erase=mass_erase)
+            segments = parse_load_segments(image, flash_ranges)
+            if not segments:
+                raise ValueError("ELF has no PT_LOAD segments with data to program")
+            algo_addr = flash_ranges[0][0]
         else:
-            self.ensure_flm_algo(addr=addr, device=target)
-            if mass_erase:
-                # No further gate: the guard above already settled whether this
-                # call may proceed at all, and re-checking here would refuse a
-                # forced bump the caller already paid for.
-                erase_result = self._erase_all_on_pod()
-                if not erase_result.get("ok"):
-                    result = erase_result
-                else:
-                    result = None
-            else:
-                result = None
-            if result is None:
-                # Flash in <=64KB page-aligned sub-flashes (#35 loop-starvation)
-                # and end-to-end verify the whole image (a mid-stream drop the
-                # per-chunk verify misses). Read the image whole - flash images
-                # are small, and the verify reads it anyway.
-                with open(image, "rb") as f:
-                    data = f.read()
-                result = self._flash_region_chunked(addr, data, port, verify)
+            with open(image, "rb") as f:
+                segments = [(addr, f.read(), "flash")]
+            algo_addr = addr
+        stolen = self._guard_live_attach(keep_attached, force=force)
+        geometry = self.ensure_flm_algo(addr=algo_addr, device=target)
+        if (geometry.get("page_buffer") is None or
+                "timeout_prog_ms" not in geometry or "timeout_erase_ms" not in geometry):
+            geometry = self.ensure_flm_algo(addr=algo_addr, device=target,
+                                            force=True)
+        if (geometry.get("page_buffer") is None or
+                geometry["page_buffer"] < geometry["page_size"]):
+            raise ValueError(
+                "installed flash algorithm page_buffer must be at least page_size")
+        if "timeout_prog_ms" not in geometry or "timeout_erase_ms" not in geometry:
+            raise ValueError("installed flash algorithm timeout metadata is missing")
+        result = self._flash_image(segments, geometry, flash_ranges, port,
+                                   verify, mass_erase, elf)
 
         if stolen:
             result = dict(result, stole_from=stolen)
         return result
 
-    def _flash_dut_elf(self, image: str, flash_ranges: list,
-                       port: int = 3333, verify: bool = True,
-                       mass_erase: bool = False) -> dict:
-        """Flash an ELF image segment-by-segment via flash_stream / write_mem_stream.
+    def _flash_image(self, segments, geometry, flash_ranges, port, verify,
+                     mass_erase, elf):
+        """Run one sector-preserving image transaction, keeping the DUT halted."""
+        import zlib
+        from pod.flash_plan import plan_sectors
 
-        RAM segments use write_mem_stream (no flash algo involved). Returns an
-        aggregated dict {ok, segments, bytes}. Assumes the caller (flash_dut)
-        already ran the usbip guard; does not re-gate.
-        """
-        from pod.elf_loader import parse_load_segments
+        sectors = plan_sectors(segments, geometry, flash_ranges)
+        counts = [0] * len(segments)
+        completed = [0] * len(segments)
+        received = [0] * len(segments)
+        attempted = []
+        issued = []
+        worker_result = {}
+        process_lock = threading.Lock()
+        process = [None]
+        cancel = threading.Event()
+        cleanup_error = None
+        erase_s = (geometry.get("timeout_erase_ms") or 8000) / 1000
+        program_s = max(geometry.get("timeout_prog_ms") or 8000, 1000) / 1000
+        page_size = geometry["page_size"]
+        runs = geometry.get("sectors") or [(0, page_size)]
+        sector_count = sum(
+            ((runs[i + 1][0] if i + 1 < len(runs) else geometry["flash_size"]) -
+             start) // size for i, (start, size) in enumerate(runs))
+        cmd = ("import annealage_pod.debug.ops as o;"
+               "print(o.flash_image_stream(port=%d, verify=%s, flash_ranges=%r, caller=%r))"
+               % (port, bool(verify), flash_ranges, self.caller))
 
-        segments = parse_load_segments(image, flash_ranges)
-        if not segments:
-            raise ValueError("ELF has no PT_LOAD segments with data to program")
+        def run():
+            try:
+                if self._runner is not _subprocess.run or "_exec_guarded" in self.__dict__:
+                    worker_result["out"] = self._exec_guarded(cmd)
+                    return
+                argv = self._argv("exec", cmd)
+                deadline = time.monotonic() + SWD_STICKY_RETRY_S
+                while True:
+                    with process_lock:
+                        if cancel.is_set():
+                            return
+                        proc = _subprocess.Popen(argv, stdout=_subprocess.PIPE,
+                                                 stderr=_subprocess.PIPE, text=True)
+                        process[0] = proc
+                    stdout, stderr = proc.communicate()
+                    with process_lock:
+                        process[0] = None
+                    if not proc.returncode:
+                        worker_result["out"] = stdout
+                        return
+                    blob = ((stdout or "") + (stderr or "")).lower()
+                    if (cancel.is_set() or
+                            not any(s in blob for s in SWD_BUSY_MARKERS) or
+                            "lease released" not in blob or time.monotonic() >= deadline):
+                        raise PodExecError("exec", proc.returncode, stdout,
+                                           stderr, caller=self.caller)
+                    if cancel.wait(1.0):
+                        return
+            except Exception as exc:
+                worker_result["exc"] = exc
 
-        if mass_erase:
-            erase_result = self._erase_all_on_pod()
-            if not erase_result.get("ok"):
-                return {"ok": False, "segments": [], "bytes": 0,
-                        "err": erase_result.get("err", "erase_all failed"),
-                        "state": erase_result.get("state")}
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        sock = None
+        error = None
+        mass_attempted = False
+        in_flight = None
+        try:
+            sock = self._connect_worker_stream(port, worker, worker_result,
+                                               "flash image", False)
+            deadline = None
 
-        seg_results = []
-        all_ok = True
-        total_bytes = 0
+            def phase(seconds):
+                nonlocal deadline
+                deadline = time.monotonic() + seconds
 
-        err = None
-        erased: list = []
-        state = None
-        for lma, data, region in segments:
-            size = len(data)
-            if region == "flash":
-                # <=64KB sub-flashes (#35) + end-to-end CRC verify of the segment:
-                # the per-chunk verify in the program path cannot catch a chunk
-                # lost mid-stream, so the whole segment is re-read and compared.
-                seg_dict = self._flash_region_chunked(lma, data, port, verify)
-            else:
-                # Guard the RAM write with the DUT's DECLARED flash geometry, not
-                # the pod's nRF-hardcoded FLASH_TOP, so "no MEM-AP write into a
-                # flash region" is correct for the actual target. RAM segments are
-                # MEM-AP writes (no erase/stream-drop risk) and are not CRC-checked.
-                cmd = self._write_mem_stream_cmd(lma, size, port,
-                                                 protect=flash_ranges,
-                                                 caller=self.caller)
-                seg_dict = self._stream_region(cmd, data, size, port)
-            seg_dict["lma"] = lma
-            seg_dict["region"] = region
-            seg_results.append(seg_dict)
-            # bytes counts flash actually programmed, including a segment that
-            # failed part-way; RAM segments only count when they succeed.
-            if region == "flash":
-                total_bytes += seg_dict.get("bytes", 0)
-                erased.extend(seg_dict.get("erased") or [])
-            elif seg_dict.get("ok"):
-                total_bytes += size
-            if not seg_dict.get("ok"):
-                # Fail fast: a partial flash is bad, so stop before writing more.
-                # seg_results carries what was applied; err names the failure.
-                all_ok = False
-                err = "segment at 0x%08x (%s) failed: %s" % (
-                    lma, region, seg_dict.get("err"))
-                state = seg_dict.get("state")
-                break
+            def set_remaining():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("flash transaction phase timed out")
+                sock.settimeout(remaining)
 
-        result = {"ok": all_ok, "segments": seg_results, "bytes": total_bytes,
-                  "err": err}
-        if erased:
-            result["erased"] = erased
-        if state:
-            result["state"] = state
+            def header(op, addr=0, length=0, argument=0):
+                set_remaining()
+                sock.sendall(struct.pack("<BIII", op, addr, length, argument))
+
+            def ack(phase_name):
+                set_remaining()
+                status = sock.recv(1)
+                if not status:
+                    raise EOFError("missing %s status" % phase_name)
+                if status != b"\x00":
+                    raise RuntimeError("%s failed (status %s)" %
+                                       (phase_name, status.hex()))
+
+            if mass_erase:
+                mass_attempted = True
+                attempted.append([geometry["flash_base"],
+                                  geometry["flash_base"] + geometry["flash_size"]])
+                in_flight = {"operation": "mass_erase", "state": "unknown"}
+                phase(40 + sector_count * erase_s)
+                header(3)
+                ack("mass erase")
+                in_flight = None
+            for sector in sectors:
+                start, size = sector["addr"], sector["size"]
+                if sector["complete"]:
+                    data = bytearray(size)
+                else:
+                    in_flight = {"operation": "read", "addr": start,
+                                 "length": size, "state": "unknown"}
+                    phase(40 + 2 * ((size + 1023) // 1024))
+                    header(1, start, size)
+                    ack("sector read")
+                    data = bytearray(size)
+                    view = memoryview(data)
+                    offset = 0
+                    while offset < size:
+                        set_remaining()
+                        n = sock.recv_into(view[offset:offset + min(4096, size - offset)])
+                        if not n:
+                            raise EOFError("short sector read (%d/%d bytes)" % (offset, size))
+                        offset += n
+                    ack("sector read completion")
+                    in_flight = None
+                for offset, index, source_offset, length in sector["pieces"]:
+                    data[offset:offset + length] = memoryview(segments[index][1])[
+                        source_offset:source_offset + length]
+                attempted.append([start, start + size])
+                issued.append(("flash", sector))
+                in_flight = {"operation": "write", "addr": start,
+                             "length": size, "state": "unknown"}
+                phase(40 + erase_s)
+                header(2, start, size, zlib.crc32(data) & 0xffffffff)
+                ack("sector erase")
+                view = memoryview(data)
+                for offset in range(0, size, 4096):
+                    phase(40 + ((4096 + page_size - 2) // page_size + 1) * program_s)
+                    set_remaining()
+                    sock.sendall(view[offset:offset + 4096])
+                    ack("sector program")
+                    end = min(offset + 4096, size)
+                    for piece_offset, index, _, length in sector["pieces"]:
+                        received[index] += max(
+                            0, min(end, piece_offset + length) -
+                            max(offset, piece_offset))
+                phase(40 + 2 * ((size + 1023) // 1024))
+                ack("sector verification" if verify else "sector completion")
+                for _, index, _, length in sector["pieces"]:
+                    counts[index] += length
+                    completed[index] += length
+                in_flight = None
+            for index, (addr, data, region) in enumerate(segments):
+                if region != "ram":
+                    continue
+                issued.append(("ram", index))
+                in_flight = {"operation": "ram", "addr": addr,
+                             "length": len(data), "state": "unknown"}
+                phase(40)
+                header(4, addr, len(data))
+                ack("RAM setup")
+                view = memoryview(data)
+                for offset in range(0, len(data), 4096):
+                    phase(40)
+                    set_remaining()
+                    sock.sendall(view[offset:offset + 4096])
+                    ack("RAM write")
+                    counts[index] += min(4096, len(data) - offset)
+                    received[index] += min(4096, len(data) - offset)
+                    completed[index] += min(4096, len(data) - offset)
+                in_flight = None
+            in_flight = {"operation": "finish", "state": "unknown"}
+            phase(40)
+            header(5)
+            ack("transaction finish")
+            in_flight = None
+        except (OSError, EOFError, RuntimeError) as exc:
+            error = str(exc)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError as exc:
+                    cleanup_error = "closing flash socket: %s" % exc
+            worker.join(_FLASH_WORKER_GRACE_S)
+            if worker.is_alive():
+                cancel.set()
+                with process_lock:
+                    proc = process[0]
+                    try:
+                        if proc is not None and proc.poll() is None:
+                            proc.terminate()
+                    except OSError as exc:
+                        cleanup_error = ((cleanup_error + "; ") if cleanup_error else "") + \
+                            "terminating flash worker: %s" % exc
+                worker.join(_FLASH_WORKER_STOP_S)
+                if worker.is_alive() and proc is not None:
+                    try:
+                        with process_lock:
+                            if proc.poll() is None:
+                                proc.kill()
+                    except OSError as exc:
+                        cleanup_error = ((cleanup_error + "; ") if cleanup_error else "") + \
+                            "killing flash worker: %s" % exc
+                    worker.join(_FLASH_WORKER_STOP_S)
+                if worker.is_alive():
+                    cleanup_error = ((cleanup_error + "; ") if cleanup_error else "") + \
+                        "flash worker did not stop after cancellation"
+
+        pod_result = _last_dict(worker_result.get("out", ""))
+        if worker_result.get("exc") is not None:
+            error = error or str(worker_result["exc"])
+        worker_error = worker_result.get("exc")
+        if not pod_result.get("ok"):
+            error = error or pod_result.get("err") or "missing pod transaction result"
+        if "programmed" in pod_result:
+            # The pod counter covers physical prefixes, including preserved
+            # bytes and RAM. Map those prefixes back to source fragments.
+            remaining = pod_result["programmed"]
+            mapped = [0] * len(segments)
+            for region, item in issued:
+                if region == "flash":
+                    length = min(remaining, item["size"])
+                    for offset, index, _, piece_length in item["pieces"]:
+                        mapped[index] += max(0, min(length - offset, piece_length))
+                else:
+                    length = min(remaining, len(segments[item][1]))
+                    mapped[item] += length
+                remaining -= length
+            counts = [max(known, reported) for known, reported in zip(counts, mapped)]
+        ok = error is None
+        result = {"ok": ok, "bytes": sum(counts), "err": error}
+        result["received"] = sum(received)
+        if cleanup_error:
+            result["worker_cleanup_error"] = cleanup_error
+        if elf:
+            result["segments"] = [
+                {"lma": lma, "region": region, "addr": lma,
+                 "bytes": counts[index], "received": received[index],
+                 "ok": completed[index] == len(data)}
+                for index, (lma, data, region) in enumerate(segments)]
+        else:
+            result["addr"] = segments[0][0]
+            if ok and verify:
+                result["verify"] = {"ok": True,
+                                    "crc": zlib.crc32(segments[0][1]) & 0xffffffff}
+        for lo, hi in pod_result.get("erased", []):
+            if not any(start <= lo and hi <= end for start, end in attempted):
+                attempted.append([lo, hi])
+        if attempted:
+            # Includes the in-flight command even if its header was lost.
+            result["erased"] = attempted
+        if "erased" in pod_result:
+            result["confirmed_erased"] = pod_result["erased"]
+        if "programmed" in pod_result:
+            result["programmed"] = pod_result["programmed"]
+        if "received" in pod_result:
+            result["pod_received"] = pod_result["received"]
+        if mass_attempted:
+            result["mass_erase_attempted"] = True
+        for field in ("cleanup_error", "cleanup_errors", "ram_halt", "state"):
+            if field in pod_result:
+                result[field] = pod_result[field]
+        if not ok:
+            if in_flight is not None and "programmed" not in pod_result:
+                result["in_flight"] = in_flight
+            result["state"] = pod_result.get("state") or {
+                "halted": None, "swd": "unknown"}
+            if worker_error is not None:
+                result["worker_err"] = str(worker_error)
+            if pod_result.get("err") and pod_result["err"] != error:
+                result["pod_err"] = pod_result["err"]
         return result
 
     def _gate_usbip(self, force: bool) -> Optional[dict]:

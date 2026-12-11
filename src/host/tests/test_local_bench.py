@@ -1,6 +1,10 @@
 """Routes, host locks and local-bench registration."""
 
 import json
+import struct
+import sys
+from contextlib import contextmanager
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -71,6 +75,72 @@ class TestPyocdResetHold:
             lambda *a, **k: pytest.fail("opened a probe session"))
         with pytest.raises(ValueError, match="hold_ms"):
             backend.reset_dut(mode, hold_ms=hold_ms)
+
+
+def _overlapping_elf(path, address, second):
+    ident = b"\x7fELF\x01\x01\x01" + b"\0" * 9
+    header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 40, 1, 0,
+                         52, 0, 0, 52, 32, 2, 0, 0, 0)
+    ph1 = struct.pack("<IIIIIIII", 1, 116, address, address, 4, 4, 1, 1)
+    ph2 = struct.pack("<IIIIIIII", 1, 120, address + 2, address + 2,
+                      4, 4, 1, 1)
+    path.write_bytes(header + ph1 + ph2 + b"abcd" + second)
+
+
+class TestPyocdElfValidation:
+    @pytest.mark.parametrize("address", [0x08000000, 0x20000000])
+    @pytest.mark.parametrize("mass_erase", [False, True])
+    def test_conflicts_are_rejected_before_device_access(
+            self, tmp_path, monkeypatch, address, mass_erase):
+        image = tmp_path / "image.elf"
+        _overlapping_elf(image, address, b"WXYZ")
+        backend = PyocdBackend("UID1", "original")
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("device operation before ELF validation")
+
+        monkeypatch.setattr(backend, "_check_algorithm", forbidden)
+        monkeypatch.setattr(backend, "_session", forbidden)
+        with pytest.raises(ValueError, match="conflict"):
+            backend.flash_dut(str(image), target="other", mass_erase=mass_erase)
+        assert backend.target_family == "original"
+
+    @pytest.mark.parametrize("mass_erase", [False, True])
+    def test_identical_overlaps_are_programmed(self, tmp_path, monkeypatch, mass_erase):
+        image = tmp_path / "image.elf"
+        _overlapping_elf(image, 0x08000000, b"cdXY")
+        backend = PyocdBackend("UID1")
+        events = []
+
+        @contextmanager
+        def session(*args, **kwargs):
+            events.append("session")
+            yield SimpleNamespace(session=object(),
+                                  target=SimpleNamespace(reset=lambda: events.append("reset")))
+
+        class FileProgrammer:
+            def __init__(self, session, **kwargs):
+                events.append(("programmer", kwargs["chip_erase"]))
+
+            def program(self, path, **kwargs):
+                events.append(("program", path, kwargs))
+
+        pyocd = ModuleType("pyocd")
+        flash = ModuleType("pyocd.flash")
+        programmer = ModuleType("pyocd.flash.file_programmer")
+        programmer.FileProgrammer = FileProgrammer
+        monkeypatch.setitem(sys.modules, "pyocd", pyocd)
+        monkeypatch.setitem(sys.modules, "pyocd.flash", flash)
+        monkeypatch.setitem(sys.modules, "pyocd.flash.file_programmer", programmer)
+        monkeypatch.setattr(backend, "_session", session)
+        result = backend.flash_dut(str(image), verify=False, mass_erase=mass_erase)
+        assert result["ok"]
+        assert events == [
+            "session",
+            ("programmer", "chip" if mass_erase else "sector"),
+            ("program", str(image), {"file_format": "elf"}),
+            "reset",
+        ]
 
 
 class TestRegisterNames:

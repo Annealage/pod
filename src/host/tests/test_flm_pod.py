@@ -281,7 +281,7 @@ class _CallCM:
 
 def _call_flasher(script, monkeypatch):
     monkeypatch.setattr(flm, "time", types.SimpleNamespace(
-        ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0))
+        ticks_ms=lambda: 0, ticks_diff=lambda a, b: 0, sleep_ms=lambda ms: None))
     return flm.FLMFlasher(_FakeAP(), _CallCM(script), _UNIFORM)
 
 
@@ -296,6 +296,23 @@ def test_call_ignores_reset_bit_left_before_the_call(monkeypatch):
     # Set before resume (read clears it), then the algorithm halts normally.
     f = _call_flasher([1 << 25, 0, 1 << 17], monkeypatch)
     assert f._call(0x20000061, 0x1000) == 0
+
+
+def test_call_yields_only_while_algorithm_is_running(monkeypatch):
+    f = _call_flasher([0, 0, 0, 1 << 17], monkeypatch)
+    events = []
+    read_dhcsr = f.cm.read_dhcsr
+
+    def read():
+        value = read_dhcsr()
+        events.append(("read", value))
+        return value
+
+    f.cm.read_dhcsr = read
+    monkeypatch.setattr(flm.time, "sleep_ms", lambda ms: events.append(("sleep", ms)))
+    assert f._call(0x20000061) == 0
+    assert events == [("read", 0), ("read", 0), ("sleep", 1),
+                      ("read", 0), ("sleep", 1), ("read", 1 << 17)]
 
 
 def test_uninit_after_reset_is_skipped_and_the_reset_error_survives(monkeypatch):
@@ -385,6 +402,62 @@ def test_resilient_also_recovers_from_a_pio_block_transfer_error():
     f, ap, cm, fn, calls = _dropping(_swd_dap.SWDError)
     assert f._resilient(fn) == "done"
     assert cm.reset_halted == 1
+
+
+def test_init_without_recovery_propagates_link_failure():
+    f, ap, cm, fn, calls = _dropping()
+    error = _swd_dap.TransferError("init link lost")
+
+    def call(*args):
+        calls.append(args)
+        raise error
+
+    f._call = call
+    with pytest.raises(_swd_dap.TransferError) as exc:
+        f.init(3, recover=False)
+    assert exc.value is error
+    assert len(calls) == 1
+    assert ap.timeout is None and cm.reset_halted == 0
+
+
+@pytest.mark.parametrize("failure_stage", ["init", "read", "uninit"])
+def test_crc_without_recovery_propagates_link_failure(failure_stage):
+    f, ap, cm, _, _ = _dropping()
+    events = []
+    error = _swd_dap.TransferError("link lost")
+
+    def call(pc, *args):
+        stage = "init" if pc == _UNIFORM["pc_init"] else "uninit"
+        events.append(stage)
+        if stage == failure_stage:
+            raise error
+        return 0
+
+    def read(addr, count):
+        events.append("read")
+        if failure_stage == "read":
+            raise error
+        return [0] * count
+
+    f._call = call
+    ap.read_block32 = read
+    with pytest.raises(_swd_dap.TransferError) as exc:
+        f.verify_crc(0x1000, 4, 0, recover=False, attempts=1)
+    assert exc.value is error
+    assert events == (["init"] if failure_stage == "init"
+                      else ["init", "read", "uninit"])
+    assert ap.timeout is None and cm.reset_halted == 0
+
+
+def test_verify_crc_one_attempt_does_not_retry_mismatch():
+    f = _flasher(_UNIFORM)
+    events = []
+    f.init = lambda fnc, **kw: events.append("init")
+    f.uninit = lambda fnc: events.append("uninit")
+    f.ap.read_block32 = lambda addr, count: [0] * count
+    with pytest.raises(flm.FLMError, match="CRC mismatch"):
+        f.verify_crc(0x1000, 4, 123, recover=False, attempts=1)
+    assert events == ["init", "uninit"]
 
 
 def test_verify_reinitialises_after_link_failure():
@@ -588,4 +661,52 @@ def test_verify_logs_cleanup_failure_without_masking_primary(monkeypatch, primar
     f.verify = read
     with pytest.raises(primary, match="read interrupted"):
         f._verify(0x1000, b"abcd")
-    assert events == [("uninit_err", {"fnc": 3, "err": "UnInit(fnc=3)_returned_9"})]
+    assert events == [
+        ("uninit_begin", {"fnc": 3}),
+        ("uninit_end", {"fnc": 3, "rc": 9}),
+        ("uninit_err", {"fnc": 3, "err": "UnInit(fnc=3)_returned_9"}),
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["success", "status", "exception"])
+def test_uninit_diagnostics_bracket_actual_call(monkeypatch, outcome):
+    f = _flasher(_UNIFORM)
+    events = []
+    error = RuntimeError("link failure")
+    monkeypatch.setattr(flm.diaglog, "log",
+                        lambda tag, **fields: events.append((tag, fields)))
+
+    def call(pc, fnc):
+        events.append(("call", pc, fnc))
+        if outcome == "exception":
+            raise error
+        return 9 if outcome == "status" else 0
+
+    f._call = call
+    if outcome == "exception":
+        with pytest.raises(RuntimeError) as exc:
+            f.uninit(3)
+        assert exc.value is error
+    elif outcome == "status":
+        with pytest.raises(flm.FLMError, match=r"UnInit\(fnc=3\) returned 9"):
+            f.uninit(3)
+    else:
+        assert f.uninit(3) is None
+
+    expected = [("uninit_begin", {"fnc": 3}),
+                ("call", _UNIFORM["pc_unInit"], 3)]
+    if outcome != "exception":
+        expected.append(("uninit_end", {"fnc": 3, "rc": 9 if outcome == "status" else 0}))
+    assert events == expected
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_uninit_skipped_without_call_has_no_diagnostics(monkeypatch, lost):
+    algo = _UNIFORM if lost else {k: v for k, v in _UNIFORM.items() if k != "pc_unInit"}
+    f = _flasher(algo)
+    f._lost = lost
+    events = []
+    monkeypatch.setattr(flm.diaglog, "log",
+                        lambda tag, **fields: events.append((tag, fields)))
+    assert f.uninit(3) is None
+    assert events == []

@@ -40,8 +40,8 @@ hardware-validated results, see `spike-findings.md` section 6.
 
 The package must be importable on the pod. Two ways:
 
-- Resident (production): copy `__init__.py`, `_version.py`, and `debug/*.py`
-  under `/lib/annealage_pod/` on the pod, e.g.
+- Resident (production): copy the package-root modules and `debug/*.py` under
+  `/lib/annealage_pod/` on the pod, e.g.
 
   ```bash
   DEV=/dev/serial/by-id/usb-MicroPython_Board_in_FS_mode_<serial>-if00
@@ -49,10 +49,11 @@ The package must be importable on the pod. Two ways:
   for d in ('/lib','/lib/annealage_pod','/lib/annealage_pod/debug'):
       try: os.mkdir(d)
       except OSError: pass"
-  mpremote connect "$DEV" resume cp src/mpy/annealage_pod/__init__.py :/lib/annealage_pod/__init__.py
-  mpremote connect "$DEV" resume cp src/mpy/annealage_pod/_version.py :/lib/annealage_pod/_version.py
-  for f in __init__ swd_pio swd_dap flm ops; do
-    mpremote connect "$DEV" resume cp "src/mpy/annealage_pod/debug/$f.py" ":/lib/annealage_pod/debug/$f.py"
+  for f in src/mpy/annealage_pod/*.py; do
+    mpremote connect "$DEV" resume cp "$f" ":/lib/annealage_pod/${f##*/}"
+  done
+  for f in src/mpy/annealage_pod/debug/*.py; do
+    mpremote connect "$DEV" resume cp "$f" ":/lib/annealage_pod/debug/${f##*/}"
   done
   ```
 
@@ -87,13 +88,27 @@ calling `ops.*` directly, e.g. from a human at the REPL) is never gated -
 deliberate god-mode, not an oversight.
 
 - `info() -> {dpidr, cpuid, part, flash_kb, ram_kb}` - identify the target.
+- `flash_image_stream(port=3333, verify=True, flash_ranges=None, caller=None)` -
+  the sector-aware transaction used by `Pod.flash_dut` for ELF and flat binary
+  images. It plans against the installed FLM erase-sector map, preserving
+  existing bytes in partial sectors and gaps. Before reading a sector to
+  preserve its contents, it runs CMSIS `Init(3)` to configure flash for reading.
+  Each touched sector is erased and programmed once; when verification is
+  enabled, the complete reconstructed sector is verified.
+  The target stays halted throughout the transaction and is reset and resumed
+  on success (RAM image data is resumed without another reset). After an erase
+  attempt, a failure leaves it halted when SWD permits and reports attempted
+  or possibly changed ranges and the target state when known. A lost connection
+  can leave the target state unknown. This is not power-loss atomicity.
+  Explicit mass erase discards existing flash data.
 - `flash_stream(addr, total_len, port=3333, chunk=4096, verify=True, verify_region=None) -> {ok, addr, bytes, err, programmed, erase_start, erase_len, erase_complete, state}`
   Open a short-lived TCP receiver on `port`; the host connects and streams the
   image straight into a pod RAM buffer that is erased-once then programmed and
   verified chunk by chunk. If `verify_region` is `(start, length, source_crc)`,
   verification also compares the whole region's CRC before the final reset and
   returns it as `verify_crc`. `verify=False` disables both checks. Nothing is
-  written to the pod filesystem. This is what `Pod.flash_dut` drives.
+  written to the pod filesystem. This is a lower-level API, not the default
+  `Pod.flash_dut` image path.
 - `flash_file(addr, path, verify=True) -> {ok, addr, bytes, ms}`
   Program from a pod-resident file in bounded chunks. Use when the image is
   already on the pod; otherwise prefer `flash_stream` (no filesystem).
@@ -111,9 +126,9 @@ deliberate god-mode, not an oversight.
   flash region read back over SWD (MEM-AP block reads, never held whole in RAM).
   A standalone diagnostic; unlike stream verification, it does not configure
   the target's flash mapping with the CMSIS algorithm. `Pod.flash_dut` verifies
-  each whole source region during its final stream, while the algorithm has the
-  target configured, before resetting and resuming it. See `troubleshooting.md`
-  Cause 3 for symptoms of a flash hole.
+  complete reconstructed sectors while the algorithm has the target configured,
+  before resetting and resuming it. See `troubleshooting.md` Cause 3 for symptoms
+  of a flash hole.
 
 The flashing operations run the generic CMSIS-FLM algorithm in target SRAM
 (`flm`, see "Generic CMSIS-FLM flashing" below), validated on the nRF52840.
@@ -221,9 +236,9 @@ mpremote connect "$DEV" resume exec "import annealage_pod.debug.ops as o; print(
 # -> {'part': 337984, 'flash_kb': 1024, 'ram_kb': 256, 'dpidr': 731911287, 'cpuid': 1091551809}
 ```
 
-`flash_stream` / `dump_stream` need a host on the other end of the TCP port, so
-they are normally invoked through `Pod.flash_dut` / `Pod.read_dut` rather than a
-bare `exec` (which would block at `accept`).
+`flash_image_stream` / `flash_stream` / `dump_stream` need a host on the other
+end of the TCP port, so they are normally invoked through `Pod.flash_dut` /
+`Pod.read_dut` rather than a bare `exec` (which would block at `accept`).
 
 `dump_stream` is paced by SWD MEM-AP reads: about 20 KiB/s, so 8 MiB takes about
 7 minutes through `pod dut mem <label> <addr> <len> --out FILE` (the CLI blocks
@@ -271,7 +286,7 @@ The pod carries no algorithms of its own. The host extracts one from the
 target's pack on demand and installs it with `ops.set_flm_algo(algo)`, which
 holds it for the VM lifetime; `ops.flm_algo_info()` reports what is installed
 without echoing the blob back. `ops.erase_all` / `ops.flash_file` /
-`ops.flash_stream` raise if nothing is installed yet.
+`ops.flash_stream` / `ops.flash_image_stream` raise if nothing is installed yet.
 
 The image is shipped in base64 chunks via `ops.stage_flm_blob()` rather than as
 one source literal, since a vendor algorithm runs to tens of KB and the pod
@@ -289,7 +304,7 @@ pod flm <label>                          # what the pod has installed
 pod flm <label> --device nRF52840_xxAA   # resolve from the pack cache + install
 pod flm <label> --algorithm MIMXRT105x_QuadSPI_4KB_SEC   # pick one by .FLM stem
 pod flm <label> --pack /path/to/x.pack   # or from an explicit pack
-pod dut flash <label> fw.bin              # installs automatically if needed
+pod dut flash <label> fw.elf              # installs automatically if needed
 ```
 
 The device name defaults to the DUT's declared `target_family` in the registry.

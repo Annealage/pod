@@ -202,6 +202,7 @@ class FLMFlasher:
                             dhcsr=diaglog.h(d), ms=timeout_ms, at=at, lr=lr)
                 raise FLMError("algo call timed out at pc=0x%08x (stuck at %s)"
                                % (pc, at))
+            time.sleep_ms(1)
         rc = cm.read_core_reg(0)
         diaglog.log("algo", pc=diaglog.h(pc), r0=diaglog.h(r0), r1=diaglog.h(r1),
                     rc=rc, rst_before=int(rst_before),
@@ -209,7 +210,7 @@ class FLMFlasher:
         diaglog.drain()
         return rc
 
-    def init(self, fnc, addr=None, clk=0):
+    def init(self, fnc, addr=None, clk=0, recover=True):
         def _init():
             a = self.algo
             self.load()
@@ -218,7 +219,10 @@ class FLMFlasher:
                 r = self._call(a["pc_init"], base, clk, fnc)
                 if r:
                     raise FLMError("Init(fnc=%d) returned %d" % (fnc, r))
-        self._resilient(_init)
+        if recover:
+            self._resilient(_init)
+        else:
+            _init()
 
     def uninit(self, fnc):
         # After a reset or timeout the algorithm's state is gone, so UnInit can
@@ -226,7 +230,9 @@ class FLMFlasher:
         if self._lost:
             return
         if "pc_unInit" in self.algo:
+            diaglog.log("uninit_begin", fnc=fnc)
             r = self._call(self.algo["pc_unInit"], fnc)
+            diaglog.log("uninit_end", fnc=fnc, rc=r)
             if r:
                 raise FLMError("UnInit(fnc=%d) returned %d" % (fnc, r))
 
@@ -247,11 +253,14 @@ class FLMFlasher:
         diaglog.log("relink_ok")
         return fn()
 
-    def _verify_attempt(self, read):
+    def _verify_attempt(self, read, recover=True):
         # A relink resets the target and loses the flash mapping, so retry the
         # entire Init/read/UnInit sequence rather than just the memory read.
         def attempt():
-            self.init(3)
+            if recover:
+                self.init(3)
+            else:
+                self.init(3, recover=False)
             try:
                 result = read()
             except BaseException:
@@ -260,14 +269,18 @@ class FLMFlasher:
             try:
                 self.uninit(3)
             except LinkError as e:
+                if not recover:
+                    raise
                 raise FLMError("UnInit(verify) failed: %s" % e)
             return result
-        return self._resilient(attempt)
+        return self._resilient(attempt) if recover else attempt()
 
     def _verify(self, addr, data):
         self._verify_attempt(lambda: self.verify(addr, data))
 
-    def verify_crc(self, start, length, source_crc):
+    def verify_crc(self, start, length, source_crc, recover=True, attempts=3):
+        if attempts < 1:
+            raise ValueError("attempts must be positive")
         # Read aligned blocks into one reusable buffer, trimming the first and
         # last words to the exact requested byte range.
         import binascii
@@ -292,11 +305,15 @@ class FLMFlasher:
                 skip = 0
             return crc & 0xffffffff
 
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
-                actual = self._verify_attempt(read_crc)
+                actual = self._verify_attempt(read_crc, recover=recover)
             except FLMError:
                 raise
+            except LinkError as e:
+                if not recover:
+                    raise
+                raise FLMError("verify CRC read failed: %s" % e)
             except Exception as e:
                 raise FLMError("verify CRC read failed: %s" % e)
             if actual == source_crc:
