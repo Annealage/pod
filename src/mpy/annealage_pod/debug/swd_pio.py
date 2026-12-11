@@ -360,8 +360,8 @@ class SWDPio:
         # followed by a DP RDBUFF read that yields that word, mirroring
         # MEMAP.read_ap but without the per-word method chain. Caller sets CSW to
         # 32-bit auto-increment and writes TAR; SELECT must be AP bank 0 with
-        # DPBANKSEL=0 (so RDBUFF reads the AP result). Parity is clocked but not
-        # checked (a bad read shows up as a verify mismatch); ACK is checked.
+        # DPBANKSEL=0 (so RDBUFF reads the AP result). Both data phases have
+        # their parity checked, including the discarded posted response.
         # A WAIT (ack=2) means the AP has not finished the bus read yet (slow
         # memory, e.g. the first XIP read through the i.MX RT FlexSPI); the
         # request is not accepted, so it is re-issued until the _WAIT_MS budget
@@ -400,13 +400,15 @@ class SWDPio:
                 if (n & wait_mask) == 0 and (
                         n >= wait_max or ticks_diff(ticks_ms(), t0) > wait_ms):
                     raise SWDError("DRW read ack=%d" % a, a)
-            sm.put(63)                    # 32-bit input (data, discard)
-            sm.get()
-            sm.put(1)                     # 1-bit input (parity, discard)
-            sm.get()
+            sm.put(63)                    # 32-bit input (posted data)
+            value = sm.get()
+            sm.put(1)                     # 1-bit input (parity)
+            par = sm.get() >> 31
             if trn:
                 sm.put(trn_ctl)           # read->write turnaround
                 sm.get()
+            if parity32(value) != par:
+                raise SWDError("DRW read parity")
             # RDBUFF read: yields the word the posted read latched
             n = 0
             t0 = 0
@@ -429,12 +431,15 @@ class SWDPio:
                         n >= wait_max or ticks_diff(ticks_ms(), t0) > wait_ms):
                     raise SWDError("RDBUFF read ack=%d" % a, a)
             sm.put(63)                    # 32-bit input (data)
-            push(sm.get() & 0xFFFFFFFF)
+            value = sm.get() & 0xFFFFFFFF
             sm.put(1)
-            sm.get()
+            par = sm.get() >> 31
             if trn:
                 sm.put(trn_ctl)
                 sm.get()
+            if parity32(value) != par:
+                raise SWDError("RDBUFF read parity")
+            push(value)
         return out
 
 

@@ -151,6 +151,52 @@ def test_block_read_retries_waits_on_both_transfers(pio, clock):
     assert swd.read_drw_block(1) == [DATA]
 
 
+class _BlockReadSM(_FakeSM):
+    def __init__(self, words, bad_parity=None):
+        super().__init__([OK])
+        self.words = iter(words)
+        self.bad_parity = bad_parity
+        self.phase = 0
+        self.inputs = []
+
+    def get(self):
+        n = self._input_bits
+        self.inputs.append(n)
+        if n == 32:
+            self.word = next(self.words)
+            return self.word
+        if n == 1:
+            parity = bin(self.word).count("1") & 1
+            parity ^= self.phase == self.bad_parity
+            self.phase += 1
+            return parity << 31
+        return super().get()
+
+
+def test_block_read_returns_words_with_valid_parity(pio, clock):
+    swd = _swd(pio, [OK])
+    swd.sm = _BlockReadSM([0, 0x12345678, 0x12345678, 0x80000000])
+    assert swd.read_drw_block(2) == [0x12345678, 0x80000000]
+
+
+@pytest.mark.parametrize("phase, message, requests", [
+    (0, "DRW read parity", 1),
+    (1, "RDBUFF read parity", 2),
+    (2, "DRW read parity", 3),
+    (3, "RDBUFF read parity", 4),
+])
+def test_block_read_rejects_bad_parity_after_turnaround(
+        pio, clock, phase, message, requests):
+    swd = _swd(pio, [OK])
+    swd.sm = _BlockReadSM([0, 0x12345678, 0x12345678, 0x80000000], phase)
+    with pytest.raises(pio.SWDError, match=message):
+        swd.read_drw_block(2)
+    assert swd.sm.requests == requests
+    assert swd.sm.inputs[-2:] == [1, swd.TRN_RW]
+    assert swd.write(0, 0, 0xA5A5A5A5) == OK
+    assert 0xA5A5A5A5 in swd.sm.outputs
+
+
 def test_block_read_raises_when_a_wait_outlasts_the_time_budget(pio, clock):
     clock.step = pio._WAIT_MS
     swd = _swd(pio, [WAIT])

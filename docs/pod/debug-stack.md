@@ -13,10 +13,10 @@ hardware-validated results, see `spike-findings.md` section 6.
 ## Hardware
 
 - Pod `GP14` = SWDIO, `GP15` = SWCLK, common GND to the target.
-- Default SWCLK is `clkdiv=16` = 4.69 MHz write / 3.13 MHz read, inside the
-  nRF52840's 8 MHz SWDCLK maximum (authoritative: `swd_pio.DEFAULT_CLKDIV`).
-  Smaller divisors run over spec: `clkdiv=8` = 9.4 MHz write / 6.25 MHz read
-  gives intermittent ACK=3 / parity errors, worst on a cold DUT.
+- At 150 MHz, the default `clkdiv=16` gives 4.6875 MHz write / 2.34375 MHz
+  read, inside the nRF52840's 8 MHz SWDCLK maximum (authoritative:
+  `swd_pio.DEFAULT_CLKDIV`). `clkdiv=8` gives 9.375 MHz write / 4.6875 MHz
+  read, with the write clock over that maximum.
 - PIO allocation (authoritative map: `annealage_pod.debug.pio_arbiter.PIO_MAP`):
   CYW43 Wi-Fi runs on PIO2 (reserved, never claimable), the SWD transport uses
   PIO1 SM4, and the logic analyser uses PIO0 (the free block). Do not build a
@@ -30,7 +30,7 @@ hardware-validated results, see `spike-findings.md` section 6.
 
 | Module | Role |
 |---|---|
-| `swd_pio.SWDPio` | SWD bit transport on a PIO state machine; raw DP/AP read/write, plus inlined `read_drw_block` / `write_drw_block` for fast block transfer. |
+| `swd_pio.SWDPio` | SWD bit transport on a PIO state machine; raw DP/AP read/write, plus inlined `read_drw_block` / `write_drw_block` for fast block transfer. Scalar and block reads check parity and report errors. |
 | `swd_dap.DebugPort` / `MEMAP` / `CortexM` | ADIv5 debug port (line bring-up, power, SELECT banking, sticky-error recovery, `resync`), MEM-AP (8/16/32-bit + 32-bit block with TAR auto-increment), and Cortex-M halt/resume/reset. |
 | `flm.FLMFlasher` | Generic CMSIS flash-algorithm runner: loads a vendor FLM blob into target RAM and calls its Init/EraseSector/ProgramPage. Works for any chip with a CMSIS pack. |
 | `dbgsrv` (pod) + `pod.gdbserver` (host) | GDB debugging: a binary debug-command server on the pod (port 3335) plus a host GDB RSP translator, so host `gdb` debugs a DUT through the pod. FPB hardware breakpoints live in `CortexM`. |
@@ -397,7 +397,7 @@ The host reads it with `pod.podlog.PodLogCapture`, which writes every line to `<
   CMSIS Device Family Pack via the host-side on-demand pack lookup
   (`pod.cmsis_pack`), but need validation on that silicon - it has only run
   against the nRF52840.
-- SWD clock tops out at 9.375 MHz reliably; >= 10 MHz needs PIO input-phase
-  tuning.
+- The nRF52840's 8 MHz SWDCLK maximum rules out `clkdiv=8`, whose write clock
+  is 9.375 MHz.
 - `resume` + editing PIO modules accumulates PIO instruction memory; clear with
   `rp2.PIO(1).remove_program()` or a soft reset (see `dev-notes.md`).

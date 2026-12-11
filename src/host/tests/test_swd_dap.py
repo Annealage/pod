@@ -131,6 +131,49 @@ def test_reconnect_gives_up_after_its_timeout(swd_dap, clock):
     assert clock[0] <= 60
 
 
+class _PostedReadSwd:
+    def __init__(self, d, posted):
+        self.d = d
+        self.posted = posted
+        self.reads = []
+        self.writes = []
+
+    def read(self, apndp, addr):
+        self.reads.append((apndp, addr))
+        if apndp:
+            return self.posted
+        return self.d.SWD_OK, 0x12345678
+
+    def write(self, apndp, addr, value):
+        self.writes.append((apndp, addr, value))
+        return self.d.SWD_OK
+
+
+@pytest.mark.parametrize("ack", [2, 4, 7])
+def test_posted_ap_read_failure_does_not_fetch_rdbuff(swd_dap, ack):
+    swd = _PostedReadSwd(swd_dap, (ack, None))
+    with pytest.raises(swd_dap.TransferError) as exc:
+        swd_dap.DebugPort(swd=swd).read_ap(swd_dap.AP_IDR, apsel=2)
+    assert exc.value.ack == ack
+    assert swd.reads == [(1, swd_dap.AP_IDR & 0xC)]
+    assert swd.writes == [(0, swd_dap.DP_SELECT, 0x020000F0)]
+
+
+def test_posted_ap_read_parity_error_does_not_fetch_rdbuff(swd_dap):
+    swd = _PostedReadSwd(swd_dap, (swd_dap.SWD_OK, ("PARITY", 0xDEADBEEF)))
+    with pytest.raises(swd_dap.TransferError, match="parity error") as exc:
+        swd_dap.DebugPort(swd=swd).read_ap(swd_dap.AP_IDR)
+    assert exc.value.ack is None
+    assert swd.reads == [(1, swd_dap.AP_IDR & 0xC)]
+
+
+def test_posted_ap_read_returns_rdbuff_not_previous_result(swd_dap):
+    swd = _PostedReadSwd(swd_dap, (swd_dap.SWD_OK, 0xDEADBEEF))
+    assert swd_dap.DebugPort(swd=swd).read_ap(swd_dap.AP_IDR, apsel=2) == 0x12345678
+    assert swd.reads == [(1, swd_dap.AP_IDR & 0xC), (0, swd_dap.DP_RDBUFF)]
+    assert swd.writes == [(0, swd_dap.DP_SELECT, 0x020000F0)]
+
+
 class _RecordingSwd:
     """SWD transport double: answers DPIDR and the power handshake and records
     every DP write."""

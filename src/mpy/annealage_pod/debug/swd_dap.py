@@ -184,7 +184,8 @@ class DebugPort:
         # AP reads are posted: the AP read returns the previous result, the
         # current value is latched into RDBUFF.
         self._select_bank(ap_addr, apsel)
-        self.swd.read(1, ap_addr & 0xC)  # posted; discard stale
+        self._unwrap(*self.swd.read(1, ap_addr & 0xC),
+                     what="read_ap 0x%x" % ap_addr)  # discard stale value
         return self._unwrap(*self.swd.read(0, DP_RDBUFF),
                             what="read_ap 0x%x" % ap_addr)
 
