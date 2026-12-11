@@ -155,6 +155,17 @@ class DebugPort:
         self.swd = swd if swd is not None else swd_pio.SWDPio(**kw)
         self._select = None   # cached DP SELECT value
         self.dpidr = None
+        self.ready_seq = getattr(self.swd, "reset_seq", 0)
+        self._legacy_seq = 0
+        self._connecting = False
+
+    def _ensure_ready(self):
+        if self._connecting:
+            return
+        if (self.ready_seq is None
+                or getattr(self.swd, "needs_dpidr", False)
+                or getattr(self.swd, "reset_seq", self.ready_seq) != self.ready_seq):
+            self.connect()
 
     # --- low-level DP/AP with error raising ---
     def _unwrap(self, ack, val, what):
@@ -165,14 +176,19 @@ class DebugPort:
         return val
 
     def read_dp(self, addr):
+        self._ensure_ready()
         return self._unwrap(*self.swd.read(0, addr), what="read_dp 0x%x" % addr)
 
     def write_dp(self, addr, value):
+        self._ensure_ready()
         ack = self.swd.write(0, addr, value)
         if ack != SWD_OK:
             raise TransferError("write_dp 0x%x: %s" % (addr, _ackname(ack)), ack)
+        if addr == DP_SELECT:
+            self._select = None
 
     def _select_bank(self, ap_addr, apsel=0):
+        self._ensure_ready()
         # SELECT: [31:24]=APSEL, [7:4]=APBANKSEL (high nibble of AP reg addr),
         # [0]=DPBANKSEL (0 here). Cache to avoid redundant writes.
         sel = (apsel << 24) | (ap_addr & 0xF0)
@@ -197,20 +213,37 @@ class DebugPort:
 
     # --- bring-up + power + recovery ---
     def connect(self):
-        # A line reset does not necessarily cancel an AP transaction left
-        # pending by a WAIT-exhausted access, so the recovery ABORT includes
-        # DAPABORT; otherwise the next AP transfer would WAIT on it again.
-        self.swd.jtag_to_swd()
-        self.dpidr = self.read_dp(DP_DPIDR)
+        return self._connect(resync=False)
+
+    def _connect(self, resync):
+        # A line reset does not necessarily cancel a pending AP transaction.
+        # Do not expose readiness or a cached SELECT until all setup succeeds.
         self._select = None
-        self.clear_sticky(abort=True)
-        self.power_up()
-        return self.dpidr
+        self.ready_seq = None
+        self.dpidr = None
+        self._connecting = True
+        try:
+            self.swd.jtag_to_swd()
+            dpidr = self.read_dp(DP_DPIDR)
+            self.clear_sticky(abort=True)
+            if resync:
+                stat = self.read_dp(DP_CTRL_STAT)
+                if (stat & PWRUP_ACK) != PWRUP_ACK:
+                    self.power_up()
+            else:
+                self.power_up()
+            self.dpidr = dpidr
+            self._legacy_seq += 1
+            self.ready_seq = getattr(self.swd, "reset_seq", self._legacy_seq)
+            return dpidr
+        finally:
+            self._connecting = False
 
     def clear_sticky(self, abort=False):
         # Clear all sticky error bits via ABORT; resets cached SELECT. abort
         # also cancels the AP transaction in flight (DAPABORT).
-        self.swd.write(0, DP_ABORT, ABORT_CLEAR_ALL | (DAPABORT if abort else 0))
+        self.write_dp(DP_ABORT, ABORT_CLEAR_ALL | (DAPABORT if abort else 0))
+        self._select = None
 
     def power_up(self, timeout=50):
         self.write_dp(DP_SELECT, 0)
@@ -234,14 +267,7 @@ class DebugPort:
         # leaves the DP state machine out of phase). A line reset + JTAG-to-SWD
         # re-syncs the DP without disturbing the AP (CSW/TAR persist); SELECT is
         # reset by the line reset, so drop the cache and re-assert power.
-        self.swd.jtag_to_swd()
-        self.dpidr = self.read_dp(DP_DPIDR)
-        self._select = None
-        self.clear_sticky(abort=True)
-        stat = self.read_dp(DP_CTRL_STAT)
-        if (stat & PWRUP_ACK) != PWRUP_ACK:
-            self.power_up()
-        return self.dpidr
+        return self._connect(resync=True)
 
 
 class MEMAP:
@@ -249,8 +275,16 @@ class MEMAP:
         self.dp = dp
         self.apsel = apsel
         self._csw = None
+        self._csw_seq = getattr(dp, "ready_seq", None)
 
     def _set_csw(self, csw):
+        ensure_ready = getattr(self.dp, "_ensure_ready", None)
+        if ensure_ready is not None:
+            ensure_ready()
+        seq = getattr(self.dp, "ready_seq", None)
+        if seq != self._csw_seq:
+            self._csw = None
+            self._csw_seq = seq
         if csw != self._csw:
             self.dp.write_ap(AP_CSW, csw, self.apsel)
             self._csw = csw

@@ -52,6 +52,7 @@ class _FakeSM:
     def __init__(self, acks):
         self.acks = list(acks)
         self.outputs = []        # data words written to the wire
+        self.events = []
         self.requests = 0
         self._want_data = False
         self._input_bits = None
@@ -60,10 +61,13 @@ class _FakeSM:
         if self._want_data:
             self._want_data = False
             self.outputs.append(v)
+            self.events.append(("out", self._output_bits, v))
             return
         if v & 1:
             self._input_bits = (v >> 1) + 1
+            self.events.append(("in", self._input_bits))
         else:
+            self._output_bits = (v >> 1) + 1
             self._want_data = True
 
     def get(self):
@@ -82,6 +86,8 @@ class _FakeSM:
 def _swd(pio, acks):
     swd = object.__new__(pio.SWDPio)
     swd.sm = _FakeSM(acks)
+    swd.reset_seq = 0
+    swd.needs_dpidr = False
     return swd
 
 
@@ -224,3 +230,60 @@ def test_block_write_raises_when_a_wait_outlasts_the_time_budget(pio, clock):
     swd = _swd(pio, [WAIT])
     with pytest.raises(pio.SWDError):
         swd.write_drw_block([1])
+
+
+@pytest.mark.parametrize("ack", [0, 3, 5, 6, 7])
+@pytest.mark.parametrize("operation", ["read", "write", "posted", "rdbuff", "block_write"])
+def test_invalid_ack_drains_before_reset_and_preserves_failure(pio, clock, ack, operation):
+    swd = _swd(pio, [OK, ack] if operation == "rdbuff" else [ack])
+    if operation == "read":
+        assert swd.read(1, 12) == (ack, None)
+    elif operation == "write":
+        assert swd.write(1, 12, 0xabcdef01) == ack
+    else:
+        with pytest.raises(pio.SWDError) as exc:
+            if operation == "block_write":
+                swd.write_drw_block([0xabcdef01])
+            else:
+                swd.read_drw_block(1)
+        assert exc.value.ack == ack
+
+    events = swd.sm.events
+    last_ack = max(i for i, event in enumerate(events) if event == ("in", 3))
+    assert events[last_ack + 1:last_ack + 4] == [
+        ("in", 32), ("in", 1), ("in", swd.TRN_RW)]
+    assert events[last_ack + 4:] == [
+        ("out", 32, 0xffffffff), ("out", 28, 0x0fffffff),
+        ("out", 2, 0)]
+    assert swd.sm.requests == (2 if operation == "rdbuff" else 1)
+    assert swd.reset_seq == 1
+    assert swd.needs_dpidr
+
+
+def test_line_reset_gates_transfers_until_valid_dpidr(pio):
+    swd = _swd(pio, [OK])
+    swd.line_reset()
+    assert swd.reset_seq == 1 and swd.needs_dpidr
+    for operation in (
+            lambda: swd.read(1, 0),
+            lambda: swd.read(0, 4),
+            lambda: swd.write(0, 0, 0),
+            lambda: swd.read_drw_block(0),
+            lambda: swd.write_drw_block([])):
+        with pytest.raises(pio.SWDError, match="DPIDR"):
+            operation()
+    assert swd.sm.requests == 0
+    assert swd.read(0, 0) == (OK, DATA)
+    assert not swd.needs_dpidr
+    assert swd.reset_seq == 1
+    assert swd.read(1, 12) == (OK, DATA)
+
+
+def test_failed_dpidr_does_not_clear_gate(pio):
+    swd = _swd(pio, [FAULT])
+    swd.line_reset()
+    assert swd.read(0, 0) == (FAULT, None)
+    assert swd.needs_dpidr
+    swd.sm = _BlockReadSM([DATA], bad_parity=0)
+    assert swd.read(0, 0) == (OK, ("PARITY", DATA))
+    assert swd.needs_dpidr

@@ -149,6 +149,8 @@ class SWDPio:
         self.swclk = Pin(swclk)
         self.sm_id = sm_id
         self.clkdiv = clkdiv
+        self.reset_seq = 0
+        self.needs_dpidr = False
         # Defensively clear this block's 32-word instruction memory before
         # adding swd_prog. A prior SWDPio dropped WITHOUT release() (a GC'd
         # session, a crash, a soft reset) frees the StateMachine object but not
@@ -211,6 +213,8 @@ class SWDPio:
 
     # --- reset / switch sequences ---------------------------------------
     def line_reset(self, clocks=60):
+        self.reset_seq += 1
+        self.needs_dpidr = True
         while clocks > 0:
             c = 32 if clocks > 32 else clocks
             self.write_bits((1 << c) - 1, c)
@@ -242,10 +246,25 @@ class SWDPio:
         if self.TRN_RW:
             self.read_bits(self.TRN_RW)
 
+    def _ensure_dpidr(self):
+        if self.needs_dpidr:
+            raise SWDError("DPIDR read or reconnect required after line reset")
+
+    def _recover_invalid_ack(self):
+        # The target may have accepted the request despite the observed ACK.
+        # Leave SWDIO released through its possible data and parity phase.
+        self.read_bits(32)
+        self.read_bits(1)
+        self._trn_read_to_write()
+        self.line_reset()
+        self.idle(2)
+
     def read(self, apndp, addr):
         # Retry on WAIT (ack=2) until the _WAIT_MS budget runs out, matching
         # pico_debug's do/while(WAIT) loop. Returns (ack, value); on any ack
         # other than OK, value is None.
+        if apndp != 0 or addr != 0:
+            self._ensure_dpidr()
         req = self._request(apndp, 1, addr)
         n = 0
         t0 = 0
@@ -255,6 +274,9 @@ class SWDPio:
             ack = (raw >> self.TRN_WR) & 0x7
             if ack == SWD_OK:
                 break
+            if ack != SWD_WAIT and ack != SWD_FAULT:
+                self._recover_invalid_ack()
+                return ack, None
             self._trn_read_to_write()
             if ack != SWD_WAIT:
                 return ack, None
@@ -268,10 +290,13 @@ class SWDPio:
         self._trn_read_to_write()
         if parity32(value) != par:
             return SWD_OK, ("PARITY", value)
+        if apndp == 0 and addr == 0:
+            self.needs_dpidr = False
         return SWD_OK, value
 
     def write(self, apndp, addr, value):
         # Retry on WAIT like read(). Returns the final ack.
+        self._ensure_dpidr()
         req = self._request(apndp, 0, addr)
         n = 0
         t0 = 0
@@ -279,6 +304,9 @@ class SWDPio:
             self.write_bits(req, 8)
             raw = self.read_bits(self.TRN_WR + 3)
             ack = (raw >> self.TRN_WR) & 0x7
+            if ack != SWD_OK and ack != SWD_WAIT and ack != SWD_FAULT:
+                self._recover_invalid_ack()
+                return ack
             self._trn_read_to_write()
             if ack == SWD_OK:
                 break
@@ -307,6 +335,7 @@ class SWDPio:
         # follows and the request is re-issued until the _WAIT_MS budget runs
         # out. Any other non-OK ACK raises. The caller verifies by read-back and
         # checks sticky errors.
+        self._ensure_dpidr()
         sm = self.sm
         req = self._request(1, 0, 0x0C)   # AP write, DRW
         trn = self.TRN_RW
@@ -325,6 +354,9 @@ class SWDPio:
                 sm.put(req)
                 sm.put(5)                 # 3-bit input (ACK)
                 ack = (sm.get() >> 29) & 7
+                if ack != 1 and ack != 2 and ack != 4:
+                    self._recover_invalid_ack()
+                    raise SWDError("DRW write ack=%d" % ack, ack)
                 if trn:
                     sm.put(trn_ctl)       # read->write turnaround
                     sm.get()
@@ -366,6 +398,7 @@ class SWDPio:
         # memory, e.g. the first XIP read through the i.MX RT FlexSPI); the
         # request is not accepted, so it is re-issued until the _WAIT_MS budget
         # runs out. Any other non-OK ACK raises.
+        self._ensure_dpidr()
         sm = self.sm
         req_drw = self._request(1, 1, 0x0C)   # AP read, DRW (posted)
         req_rb = self._request(0, 1, 0x0C)    # DP read, RDBUFF
@@ -389,6 +422,9 @@ class SWDPio:
                 a = (sm.get() >> 29) & 7
                 if a == 1:
                     break
+                if a != 2 and a != 4:
+                    self._recover_invalid_ack()
+                    raise SWDError("DRW read ack=%d" % a, a)
                 if trn:
                     sm.put(trn_ctl)       # read->write turnaround
                     sm.get()
@@ -419,6 +455,9 @@ class SWDPio:
                 a = (sm.get() >> 29) & 7
                 if a == 1:
                     break
+                if a != 2 and a != 4:
+                    self._recover_invalid_ack()
+                    raise SWDError("RDBUFF read ack=%d" % a, a)
                 if trn:
                     sm.put(trn_ctl)
                     sm.get()

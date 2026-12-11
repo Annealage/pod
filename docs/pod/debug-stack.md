@@ -133,6 +133,12 @@ The flashing operations run the generic CMSIS-FLM algorithm in target SRAM
   costs up to about 6 s in `flash_file`/`flash_stream`/`erase_all`/`reset(halt)`
   (3 s of port retries plus up to three nRST pulse-and-race attempts, skipped if
   nRST stays low after the first), before the call fails.
+- An invalid SWD ACK may conceal a transfer accepted by the target. The pod
+  clocks out the possible data phase with SWDIO released, then performs a line
+  reset. The triggering operation reports the invalid ACK; it is not replayed.
+  The next DAP operation reconnects, including a successful DPIDR read, and
+  reinitialises the cached DP SELECT and MEM-AP CSW state before use. If
+  reconnect fails, that operation reports the failure.
 - Silent debug port. When the port stops answering (a part that ran a bad image,
   or reset its debug pins after the algorithm's `UnInit`), the FLM entry points
   recover in steps. First the line is re-synced and reconnected for up to 3 s

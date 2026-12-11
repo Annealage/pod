@@ -204,6 +204,111 @@ def test_connect_recovery_cancels_a_pending_ap_transaction(swd_dap):
     assert aborts == [swd_dap.ABORT_CLEAR_ALL | swd_dap.DAPABORT]
 
 
+class _GenerationSwd:
+    def __init__(self, d):
+        self.d = d
+        self.reset_seq = 0
+        self.needs_dpidr = False
+        self.events = []
+        self.dpidr_ack = d.SWD_OK
+        self.abort_ack = d.SWD_OK
+
+    def line_reset(self):
+        self.reset_seq += 1
+        self.needs_dpidr = True
+        self.events.append(("reset",))
+
+    def jtag_to_swd(self):
+        self.line_reset()
+
+    def read(self, apndp, addr):
+        self.events.append(("read", apndp, addr))
+        if not apndp and addr == self.d.DP_DPIDR:
+            if self.dpidr_ack == self.d.SWD_OK:
+                self.needs_dpidr = False
+            return self.dpidr_ack, 0x2BA01477
+        if not apndp and addr == self.d.DP_CTRL_STAT:
+            return self.d.SWD_OK, self.d.PWRUP_ACK
+        return self.d.SWD_OK, 0x12345678
+
+    def write(self, apndp, addr, value):
+        self.events.append(("write", apndp, addr, value))
+        if not apndp and addr == self.d.DP_ABORT:
+            return self.abort_ack
+        return self.d.SWD_OK
+
+
+def test_repeated_invalid_dpidr_fails_without_recursive_reconnect(swd_dap):
+    swd = _GenerationSwd(swd_dap)
+    dp = swd_dap.DebugPort(swd)
+    swd.line_reset()
+    swd.dpidr_ack = 7
+    for _ in range(2):
+        with pytest.raises(swd_dap.TransferError) as exc:
+            dp.read_ap(swd_dap.AP_IDR)
+        assert exc.value.ack == 7
+    assert sum(event == ("reset",) for event in swd.events) == 3
+    assert dp.ready_seq is None
+    assert not any(event[0] == "write" for event in swd.events)
+
+
+def test_raw_dpidr_does_not_validate_cached_select(swd_dap):
+    swd = _GenerationSwd(swd_dap)
+    dp = swd_dap.DebugPort(swd)
+    dp.read_ap(swd_dap.AP_IDR, 2)
+    swd.line_reset()
+    swd.read(0, swd_dap.DP_DPIDR)
+    swd.events.clear()
+    dp.read_ap(swd_dap.AP_IDR, 2)
+    assert swd.events[0] == ("reset",)
+    assert ("write", 0, swd_dap.DP_SELECT, 0x020000F0) in swd.events
+    assert dp.ready_seq == swd.reset_seq
+
+
+def test_failed_abort_does_not_mark_connection_ready(swd_dap):
+    swd = _GenerationSwd(swd_dap)
+    dp = swd_dap.DebugPort(swd)
+    swd.line_reset()
+    swd.abort_ack = swd_dap.SWD_FAULT
+    with pytest.raises(swd_dap.TransferError) as exc:
+        dp.write_ap(swd_dap.AP_TAR, 0x20000000)
+    assert exc.value.ack == swd_dap.SWD_FAULT
+    assert dp.ready_seq is None
+    assert not any(event[0:2] == ("write", 1) for event in swd.events)
+    swd.abort_ack = swd_dap.SWD_OK
+    dp.write_ap(swd_dap.AP_TAR, 0x20000000)
+    assert dp.ready_seq == swd.reset_seq
+
+
+def test_each_memap_reinitialises_csw_after_recovery(swd_dap):
+    swd = _GenerationSwd(swd_dap)
+    dp = swd_dap.DebugPort(swd)
+    aps = [swd_dap.MEMAP(dp, 0), swd_dap.MEMAP(dp, 1)]
+    for ap in aps:
+        ap.read32(0x20000000)
+    swd.line_reset()
+    swd.read(0, swd_dap.DP_DPIDR)
+    swd.events.clear()
+    for ap in aps:
+        ap.read32(0x20000000)
+    csw = ("write", 1, swd_dap.AP_CSW, swd_dap.CSW_WORD)
+    assert swd.events.count(csw) == 2
+    assert swd.events[0] == ("reset",)
+
+
+def test_failed_recovery_does_not_use_cached_csw(swd_dap):
+    swd = _GenerationSwd(swd_dap)
+    dp = swd_dap.DebugPort(swd)
+    ap = swd_dap.MEMAP(dp)
+    ap.read32(0x20000000)
+    swd.line_reset()
+    swd.dpidr_ack = 7
+    swd.events.clear()
+    with pytest.raises(swd_dap.TransferError):
+        ap.read32(0x20000000)
+    assert not any(event[0:2] == ("write", 1) for event in swd.events)
+
+
 class _ResetAP:
     """Core behind a system reset: the reset vector catch holds it halted only
     when `catches`; otherwise the reset clears the halt and a later halt request
