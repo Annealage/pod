@@ -994,14 +994,14 @@ class Pod(DebugBackend):
                   force: bool = False, capture_log: bool = True) -> dict:
         """Flash a firmware image to the DUT, streamed into pod RAM (no pod FS).
 
-        Both ELF and flat binary images are programmed in one guarded
+        Intel HEX, ELF and flat binary images are programmed in one guarded
         transaction using the installed algorithm's physical sector geometry.
         Untouched bytes in each affected sector are preserved unless mass_erase
         is explicitly requested. Verification covers each reconstructed sector.
-        ELF RAM segments are written after flash and the target resumes without
-        resetting them. Returns source-byte counts and ELF segment results.
-        ELF images require declared DUT flash ranges; addr applies only to flat
-        binaries.
+        RAM segments are written after flash and the target resumes without
+        resetting them. Returns source-byte counts and addressed segment results.
+        Addressed images require declared DUT flash ranges; addr applies only
+        to flat binaries.
 
         target names the CMSIS device to resolve the algorithm for (e.g.
         "nRF52840_xxAA"), overriding the registry's declared target_family for
@@ -1020,29 +1020,36 @@ class Pod(DebugBackend):
         default on). The result carries log_file; a failed result also carries
         log_tail, the last lines the pod logged. capture_log=False skips this.
         """
-        return self._with_log(capture_log, lambda: self._flash_dut_run(
-            image, target, addr, verify, port, keep_attached, mass_erase,
-            force))
-
-    def _flash_dut_run(self, image, target, addr, verify, port, keep_attached,
-                       mass_erase, force) -> dict:
-        from pod.elf_loader import is_elf, parse_load_segments
+        from pod.elf_loader import is_elf, parse_load_segments as parse_elf
+        from pod.ihex_loader import is_hex, parse_load_segments as parse_hex
 
         elf = is_elf(image)
+        hex_image = not elf and is_hex(image)
+        addressed = elf or hex_image
         flash_ranges = getattr(self, "_elf_flash_ranges", None)
-        if elf:
+        if addressed:
             if flash_ranges is None:
                 raise ValueError(
                     "DUT flash geometry (flash_base + flash_size) must be "
-                    "declared in the registry dut block to flash an ELF image")
-            segments = parse_load_segments(image, flash_ranges)
+                    "declared in the registry dut block to flash an %s image"
+                    % ("ELF" if elf else "Intel HEX"))
+            segments = (parse_elf if elf else parse_hex)(image, flash_ranges)
             if not segments:
-                raise ValueError("ELF has no PT_LOAD segments with data to program")
+                raise ValueError("ELF has no PT_LOAD segments with data to program"
+                                 if elf else
+                                 "Intel HEX has no segments with data to program")
             algo_addr = flash_ranges[0][0]
         else:
             with open(image, "rb") as f:
                 segments = [(addr, f.read(), "flash")]
             algo_addr = addr
+        return self._with_log(capture_log, lambda: self._flash_dut_run(
+            segments, flash_ranges, algo_addr, addressed, target, verify, port,
+            keep_attached, mass_erase, force))
+
+    def _flash_dut_run(self, segments, flash_ranges, algo_addr, addressed,
+                       target, verify, port, keep_attached, mass_erase,
+                       force) -> dict:
         stolen = self._guard_live_attach(keep_attached, force=force)
         geometry = self.ensure_flm_algo(addr=algo_addr, device=target)
         if (geometry.get("page_buffer") is None or
@@ -1056,7 +1063,7 @@ class Pod(DebugBackend):
         if "timeout_prog_ms" not in geometry or "timeout_erase_ms" not in geometry:
             raise ValueError("installed flash algorithm timeout metadata is missing")
         result = self._flash_image(segments, geometry, flash_ranges, port,
-                                   verify, mass_erase, elf)
+                                   verify, mass_erase, addressed)
 
         if stolen:
             result = dict(result, stole_from=stolen)

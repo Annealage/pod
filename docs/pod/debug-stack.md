@@ -89,8 +89,12 @@ deliberate god-mode, not an oversight.
 
 - `info() -> {dpidr, cpuid, part, flash_kb, ram_kb}` - identify the target.
 - `flash_image_stream(port=3333, verify=True, flash_ranges=None, caller=None)` -
-  the sector-aware transaction used by `Pod.flash_dut` for ELF and flat binary
-  images. It plans against the installed FLM erase-sector map, preserving
+  the sector-aware transaction used by `Pod.flash_dut` for Intel HEX, ELF and
+  flat binary images. Prefer Intel HEX; ELF also carries load addresses and is
+  preferred over raw binary. A manual address is for binary only and must be
+  checked against the build scripts or linker map. The host validates HEX
+  records, addresses and overlaps before target access, even for mass erase.
+  The transaction plans against the installed FLM erase-sector map, preserving
   existing bytes in partial sectors and gaps. Before reading a sector to
   preserve its contents, it runs CMSIS `Init(3)` to configure flash for reading.
   Each touched sector is erased and programmed once; when verification is
@@ -304,7 +308,7 @@ pod flm <label>                          # what the pod has installed
 pod flm <label> --device nRF52840_xxAA   # resolve from the pack cache + install
 pod flm <label> --algorithm MIMXRT105x_QuadSPI_4KB_SEC   # pick one by .FLM stem
 pod flm <label> --pack /path/to/x.pack   # or from an explicit pack
-pod dut flash <label> fw.elf              # installs automatically if needed
+pod dut flash <label> fw.hex              # installs automatically if needed
 ```
 
 The device name defaults to the DUT's declared `target_family` in the registry.

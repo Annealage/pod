@@ -142,19 +142,29 @@ The registry lives at `~/.config/pod/pods.json` (override with `POD_CONFIG_DIR`)
 pod discover                                  # find the pod on the network
 pod register lab1 --address 192.168.0.121     # label it
 pod info lab1
-pod dut flash lab1 firmware.elf                  # stream-flash the DUT over Wi-Fi
+pod dut flash lab1 firmware.hex                  # stream-flash the DUT over Wi-Fi
 pod dut reset lab1 --mode sysreset                # reset and run
 pod exec lab1 "import machine; print(machine.freq())"
 ```
 
-For a pod-connected DUT, `flash` uses the installed CMSIS flash algorithm's
-erase-sector map for ELF and flat binary images. ELF load addresses come from
-the image; use `--addr` (decimal or `0x` hex) for a flat binary. Each touched
-sector is erased and programmed once, preserving existing bytes in partial
-sectors and gaps between image ranges. With verification enabled, the complete
-resulting sectors are verified. Nothing is written to the pod filesystem.
-ELF segments may overlap only where their bytes agree; conflicting overlaps are
-rejected before flashing.
+Prefer Intel HEX for firmware images; it carries load addresses. ELF also
+carries addresses and is preferred over raw binary. Use `--addr` (decimal or
+`0x` hex) only for a flat binary; check its address against the build scripts
+or linker map rather than guessing. Addressed images require the DUT flash
+geometry (`flash_base` and `flash_size`) in the registry.
+
+HEX is validated before target access, including when mass erase is requested:
+malformed records, conflicting overlaps and invalid address ranges are rejected.
+An unextended data record crossing the 64 KiB boundary is rejected if the
+file has no linear-address indication: 16-bit wrapping and 32-bit linear
+addressing are ambiguous. An explicit extended address record disambiguates
+the data that follows.
+Identical overlapping bytes are accepted. On a pod-connected DUT, flash ranges
+are checked against the selected CMSIS flash algorithm's geometry. Its
+sector-aware transaction erases and programs each touched sector once, preserving
+existing bytes in partial sectors and gaps between image ranges. With verification
+enabled, the complete resulting sectors are verified. Nothing is written to the
+pod filesystem. ELF segments may likewise overlap only where their bytes agree.
 
 The target stays halted throughout the transaction and is reset and resumed on
 success. After an erase attempt, a failure leaves it halted when SWD permits;
@@ -174,7 +184,7 @@ pod pack fetch Keil STM32H5xx_DFP                 # once; cached under ~/.cache/
 pod local add nucleo-h5 --family STM32H563ZITx --from-mpy-dev nucleo-h5 \
     --flash-base 0x08000000 --flash-size 0x200000  # probe uid + ttys taken from the mpy-dev registry
 pod dut identify nucleo-h5
-pod dut flash nucleo-h5 firmware.elf
+pod dut flash nucleo-h5 firmware.hex
 pod dut reset nucleo-h5
 pod bench uart nucleo-h5 --duration 5              # the probe's virtual COM port
 pod route nucleo-h5 instruments pod --pod lab1     # borrow lab1's gpio / adc / logic analyser

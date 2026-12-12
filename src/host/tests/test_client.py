@@ -864,7 +864,7 @@ class TestFlashImage:
 
     def _run(self, monkeypatch, segments, geometry, ranges=None, *,
              verify=True, mass_erase=False, fail=None, image=None, target=None,
-             selections=None):
+             selections=None, addr=0):
         import socket
         import struct
         import zlib
@@ -986,7 +986,7 @@ class TestFlashImage:
                 return dict(geometry, page_buffer=geometry["page_size"],
                             timeout_prog_ms=None, timeout_erase_ms=None)
             monkeypatch.setattr(p, "ensure_flm_algo", ensure)
-            result = p.flash_dut(str(image), target=target, verify=verify,
+            result = p.flash_dut(str(image), target=target, addr=addr, verify=verify,
                                  mass_erase=mass_erase, capture_log=False)
         return result, memory, original, erased, events, ram
 
@@ -1073,6 +1073,100 @@ class TestFlashImage:
             offset += len(data)
         path.write_bytes(header + headers + payload)
         return path
+
+    @staticmethod
+    def _hex_record(kind, address=0, data=b""):
+        record = bytes([len(data), address >> 8, address & 255, kind]) + data
+        return ":" + (record + bytes([-sum(record) & 255])).hex().upper() + "\n"
+
+    def test_public_sparse_hex_preserves_sector_and_uses_embedded_address(
+            self, monkeypatch, tmp_path):
+        rec = self._hex_record
+        image = tmp_path / "firmware"
+        image.write_text(rec(4, data=b"\x00\x01") +
+                         rec(0, 0x10, b"abc") + rec(0, 0x13, b"de") +
+                         rec(0, 0x40, b"tail") + rec(1))
+        geometry = {"flash_base": 0x10000, "flash_size": 0x1000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        selections = []
+        result, memory, original, erased, _, _ = self._run(
+            monkeypatch, [], geometry, [(0x10000, 0x11000)], image=image,
+            target="chosen-device", selections=selections, addr=0x123)
+        expected = bytearray(original)
+        expected[0x10:0x15] = b"abcde"
+        expected[0x40:0x44] = b"tail"
+        assert memory == expected and erased == [(0x10000, 0x1000)]
+        assert selections[0]["device"] == "chosen-device"
+        assert selections[0]["addr"] == 0x10000
+        assert result["ok"] and result["bytes"] == 9
+        assert sum(s["bytes"] for s in result["segments"]) == 9
+
+    def test_hex_segment_address_and_identical_overlap(self, monkeypatch, tmp_path):
+        rec = self._hex_record
+        image = tmp_path / "firmware.ihx"
+        image.write_text(rec(2, data=b"\x10\x00") +
+                         rec(0, 0x20, b"abcd") + rec(0, 0x22, b"cd") +
+                         rec(1))
+        geometry = {"flash_base": 0x10000, "flash_size": 0x1000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        result, memory, original, erased, _, _ = self._run(
+            monkeypatch, [], geometry, [(0x10000, 0x11000)], image=image)
+        expected = bytearray(original)
+        expected[0x20:0x24] = b"abcd"
+        assert result["ok"] and memory == expected
+        assert erased == [(0x10000, 0x1000)]
+
+    def test_hex_segment_wrap_programs_both_addresses(self, monkeypatch, tmp_path):
+        rec = self._hex_record
+        image = tmp_path / "wrap.hex"
+        image.write_text(rec(2, data=b"\x10\x00") +
+                         rec(0, 0xffff, b"AB") + rec(1))
+        geometry = {"flash_base": 0x10000, "flash_size": 0x10000,
+                    "page_size": 256, "sectors": [(0, 0x1000)]}
+        result, memory, original, erased, _, _ = self._run(
+            monkeypatch, [], geometry, [(0x10000, 0x20000)], image=image)
+        expected = bytearray(original)
+        expected[0xffff] = ord("A")
+        expected[0] = ord("B")
+        assert result["ok"] and result["bytes"] == 2
+        assert memory == expected
+        assert sorted(erased) == [(0x10000, 0x1000), (0x1f000, 0x1000)]
+
+    @pytest.mark.parametrize("mass_erase", [False, True])
+    @pytest.mark.parametrize("contents", [
+        ":0100000000FE\n:00000001FF\n",  # wrong checksum
+        ":not-a-record\n",
+        ":0100000000FF\n",  # missing EOF
+        ":00000005FB\n:00000001FF\n",  # invalid start linear length
+        ":00000006FA\n:00000001FF\n",  # unknown record type
+        ":01000004FFFC\n:00000001FF\n",  # invalid extended linear length
+        ":020000000102FB\n:0100010003FB\n:00000001FF\n",  # conflict
+        ":00000001FF\n:00000001FF\n",
+    ])
+    def test_bad_hex_rejected_before_any_device_access(
+            self, monkeypatch, tmp_path, contents, mass_erase):
+        image = tmp_path / "bad.hex"
+        image.write_text(contents)
+        p = Pod(addr4="10.0.0.1")
+        p._elf_flash_ranges = [(0, 0x1000)]
+        def forbidden(*args, **kwargs):
+            pytest.fail("device operation before HEX validation")
+        monkeypatch.setattr(p, "log_capture", forbidden)
+        monkeypatch.setattr(p, "_guard_live_attach", forbidden)
+        monkeypatch.setattr(p, "ensure_flm_algo", forbidden)
+        monkeypatch.setattr(p, "_flash_image", forbidden)
+        monkeypatch.setattr(p, "_erase_all_on_pod", forbidden)
+        with pytest.raises(ValueError):
+            p.flash_dut(str(image), mass_erase=mass_erase)
+
+    def test_hex_requires_declared_flash_ranges_before_access(self, monkeypatch, tmp_path):
+        image = tmp_path / "firmware.ihex"
+        image.write_text(self._hex_record(0, data=b"data") + self._hex_record(1))
+        p = Pod(addr4="10.0.0.1")
+        monkeypatch.setattr(p, "log_capture",
+                            lambda: pytest.fail("device operation before validation"))
+        with pytest.raises(ValueError, match="flash geometry"):
+            p.flash_dut(str(image))
 
     @pytest.mark.parametrize("verify", [True, False])
     def test_old_pod_fails_before_mass_erase(self, monkeypatch, tmp_path, verify):

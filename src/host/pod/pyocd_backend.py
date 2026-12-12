@@ -15,7 +15,7 @@ import socket
 import time
 from typing import Callable, Optional
 
-from pod import cmsis_pack, elf_loader, locks
+from pod import cmsis_pack, elf_loader, ihex_loader, locks
 from pod.backend import (DEFAULT_HOLD_MS, DebugBackend, check_hold_ms,
                          check_write_protect)
 
@@ -304,15 +304,20 @@ class PyocdBackend(DebugBackend):
             is_elf = f.read(4) == _ELF_MAGIC
         if is_elf:
             elf_loader.parse_load_segments(image, [])
+        is_hex = not is_elf and ihex_loader.is_hex(image)
+        hex_segments = ihex_loader.parse_load_segments(image, []) if is_hex else None
         if target and target != self.target_family:
             self.target_family = target
         base = addr or self.flash_base
-        if not is_elf and base is None:
+        if not (is_elf or is_hex) and base is None:
             raise ValueError("a flat binary needs addr or a declared dut flash_base")
         t0 = time.time()
         try:
             self._check_algorithm()
             with self._session(force, keep="release", connect_mode="halt") as s:
+                if is_hex:
+                    return self._flash_hex_session(s, image, hex_segments, verify,
+                                                   mass_erase, t0)
                 from pyocd.flash.file_programmer import FileProgrammer
                 progr = FileProgrammer(
                     s.session, progress=lambda fraction: None,
@@ -338,10 +343,83 @@ class PyocdBackend(DebugBackend):
         except Exception as exc:  # noqa: BLE001
             return self._failed(exc)
 
+    def _flash_hex_session(self, s, image, segments, verify, mass_erase, t0):
+        mutated = False
+        try:
+            flash_segments, ram_segments = [], []
+            # Classify against the target map; preflight had no target ranges.
+            end = 0
+            for address, data, _region in sorted(segments):
+                skip = max(0, end - address)
+                if skip >= len(data):
+                    continue
+                address += skip
+                data = data[skip:]
+                end = address + len(data)
+                offset = 0
+                while offset < len(data):
+                    start = address + offset
+                    region = s.target.memory_map.get_region_for_address(start)
+                    if region is None or not (region.is_flash or region.is_writable):
+                        raise ValueError("no writable memory region at 0x%08x" % start)
+                    length = min(len(data) - offset, region.end - start + 1)
+                    piece = (start, data[offset:offset + length])
+                    (flash_segments if region.is_flash else ram_segments).append(piece)
+                    offset += length
+            if flash_segments:
+                from pyocd.flash.loader import FlashLoader
+                loader = FlashLoader(
+                    s.session, progress=lambda fraction: None,
+                    chip_erase="chip" if mass_erase else "sector",
+                    smart_flash=True, keep_unwritten=True)
+                for address, data in flash_segments:
+                    loader.add_data(address, data)
+                mutated = True
+                loader.commit()
+            elif mass_erase:
+                from pyocd.flash.eraser import FlashEraser
+                eraser = FlashEraser(s.session, FlashEraser.Mode.CHIP)
+                mutated = True
+                eraser.erase()
+            if ram_segments:
+                mutated = True
+                s.target.reset_and_halt()
+                for address, data in ram_segments:
+                    s.target.write_memory_block8(address, data)
+            result = {"ok": True, "bytes": os.path.getsize(image), "err": None}
+            if verify:
+                err = self._verify(s, image, False, None, segments)
+                if err:
+                    raise RuntimeError(err)
+            if ram_segments:
+                # Closing some probes resets the target and destroys RAM.
+                s._keep = "hold"
+                s.target.resume()
+            else:
+                s.target.reset()
+            result["ms"] = int((time.time() - t0) * 1000)
+            return self._stamp(result)
+        except Exception as exc:  # noqa: BLE001 - preserve failure as a result
+            if not mutated:
+                if getattr(s, "_reused", False):
+                    # Preserve the earlier operation's held target state.
+                    s._keep = "hold"
+                    return self._failed(exc)
+                raise
+            s._keep = "hold"
+            try:
+                s.target.halt()
+            except Exception as halt_exc:  # noqa: BLE001
+                return self._stamp({"ok": False, "err": "%r; halt failed: %r" %
+                                    (exc, halt_exc)})
+            return self._failed(exc)
+
     @staticmethod
-    def _verify(s, image, is_elf, base) -> Optional[str]:
-        """Read the programmed flash back and compare; return an error or None."""
-        if is_elf:
+    def _verify(s, image, is_elf, base, hex_segments=None) -> Optional[str]:
+        """Read the programmed memory back and compare; return an error or None."""
+        if hex_segments is not None:
+            regions = [(a, data) for a, data, _region in hex_segments]
+        elif is_elf:
             from pyocd.debug.elf.elf import ELFBinaryFile
             regions = [(sec.start, bytes(sec.data)) for sec in
                        ELFBinaryFile(image).sections if sec.length]

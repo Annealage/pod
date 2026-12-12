@@ -909,9 +909,10 @@ def handle_dut_flash(label: str, image: str, target: str = None,
                      verify: bool = True) -> dict:
     """Flash a firmware image to the DUT via the pod (streamed, no pod FS).
 
-    Accepts a flat binary or an ELF file (detected by magic, not extension).
-    For ELF images the DUT flash geometry must be declared in the registry dut
-    block (flash_base + flash_size); addr is ignored.
+    Prefer Intel HEX; ELF also carries load addresses and is preferred over raw
+    binary. addr is for binary only and is ignored for HEX and ELF; check a
+    binary address against the build scripts or linker map. Addressed images
+    require DUT flash geometry in the registry (flash_base + flash_size).
 
     Flashing runs the target's CMSIS-pack algorithm, resolved and installed on
     the pod first. target names the CMSIS device (e.g. "nRF52840_xxAA") to
@@ -1915,14 +1916,15 @@ def build_server():
                 name="dut_flash",
                 description=(
                     "Flash a firmware image to the DUT over SWD via the pod, "
-                    "streamed into pod RAM (no pod filesystem). Accepts a flat "
-                    "binary or an ELF file (detected by magic, not extension). "
-                    "ALWAYS prefer the ELF: it carries load addresses. Use a "
-                    "flat binary with a manual addr only when no ELF exists, "
-                    "and then confirm the address against the build scripts "
-                    "or linker map first; never guess it. For ELF the DUT "
-                    "flash geometry must be declared in the "
-                    "registry dut block (flash_base + flash_size). Runs the "
+                    "streamed into pod RAM (no pod filesystem). Prefer Intel HEX; "
+                    "ELF also carries load addresses and is preferred over raw "
+                    "binary. Use a manual addr only for binary and confirm it "
+                    "against the build scripts or linker map; never guess it. "
+                    "HEX and ELF require DUT flash geometry in the registry "
+                    "dut block (flash_base + flash_size). HEX is validated before "
+                    "target access, including with mass erase. Pod flashing "
+                    "preserves gaps using sector-aware writes unless mass erase "
+                    "is requested. Runs the "
                     "target's CMSIS-pack flash algorithm, resolved and "
                     "installed on the pod first if it has none. Refuses "
                     "when another caller holds the USB/IP session it would "
@@ -1939,11 +1941,11 @@ def build_server():
                         "label": {"type": "string", "description": "Pod label."},
                         "image": {
                             "type": "string",
-                            "description": "Firmware image path (raw binary or ELF).",
+                            "description": "Firmware image path (Intel HEX preferred; ELF preferred over raw binary).",
                         },
                         "addr": {
                             "type": "integer",
-                            "description": "Flash base address (flat binary only; ignored for ELF). Prefer an ELF instead; if a binary is unavoidable, verify this against the build scripts or linker map.",
+                            "description": "Flash base address (raw binary only; ignored for HEX and ELF). Check it against the build scripts or linker map.",
                             "default": 0,
                         },
                         "target": {
