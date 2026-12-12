@@ -91,13 +91,9 @@ Gate: the SRSR test, then 20 consecutive full flashes with no inter-stream failu
 
 ### W6. Stream-boundary root cause
 
-The intermittent ack=7/WAIT after UnInit is still unexplained. W1 hides it; this finds it.
-
-1. Log DHCSR, DP CTRL/STAT and the last AP address on the first failure (one record, not per retry).
-2. Run 50 full flashes with `stream_reset=sysreset` and record which stream fails and the record above.
-3. Candidates to separate: watchdog reset (W5, SRSR), AHB-AP stuck on an XIP access left by the halted core's prefetch (CTRL/STAT shows the AP busy), SYSRESETREQ timing on slow-boot parts (DHCSR S_RESET_ST).
-
-Gate: a stated cause with a log that shows it, and the matching profile default.
+The initial intermittent ACK=7 trigger remains unknown. See
+[DEF-001](../../../context/defects/DEF-001-initial-swd-ack7.md) for the
+evidence, safe investigation and acceptance criteria.
 
 ### W7. Diagnostics
 
@@ -130,7 +126,7 @@ flowchart LR
   W6b --> W8
 ```
 
-1. W6 step 1 (instrumentation) first: cheap, and every later hardware run then produces evidence.
+1. Record first-failure evidence as described in DEF-001 before later recovery changes target state.
 2. W2 profile schema, then W1 ladder on top of it. These remove the ad hoc fallbacks.
 3. W5 test (watchdog proof), then W6 runs.
 4. W3, then W4 (W4 depends on a verify that works on the RT1052).

@@ -1,0 +1,60 @@
+# DEF-001: Identify the initial intermittent SWD ACK=7
+
+**Date:** 2026-12-12  
+**Status:** Ready  
+**Assignee:** Unassigned  
+**Revision:** `595203c`  
+**Discovered during:** Flashing and recovery on pod-b  
+**Area:** SWD transport, target debug and flash
+
+## Observed behaviour
+
+Pod-b is a Waveshare RP2350B-Plus-W running MicroPython `v1.29.0-preview.498.gac4f682ccb`. Its DUT is a Seeed Arch Mix (MIMXRT1052DVL5B) running MicroPython `v1.30.0-preview`. During a flash sequence, `read_dp`, `write_dp`, `read_ap` and `write_ap` intermittently reported ACK=7. A recovery attempt after a dual-feed power-cycle failed; the G2 image was subsequently restored.
+
+An ACK of 7 is a sampled `111` protocol result. It does not identify the component that failed. No analogue or digital waveform of the original first failure was captured. The records do not establish whether that failure followed UnInit, SYSRESETREQ, a power event, watchdog reset, an AP/XIP stall or marginal SWD framing or timing. The trigger remains unknown.
+
+A later pod log provides a narrower observation. In `pod-b-20261211T222641.560412Z.log`, lines 250–263, pod uptime in milliseconds records:
+
+| Event | Uptime (ms) |
+|---|---:|
+| `UnInit(3)` end | 7627460 |
+| `sysreset` SYSRESETREQ write begin / end | 7627487 / 7627491 |
+| `sysreset` reconnect begin / `read_dp 0x0: ack=7` / end | 7627492 / 7627496 / 7627509 |
+| Subsequent `reset_and_halt` SYSRESETREQ write begin / end | 7674606 / 7674609 |
+| `reset_and_halt` reconnect begin / `read_dp 0x0: ack=7` / end | 7674610 / 7674614 / 7674626 |
+
+These later ACKs occurred during reset reconnect. They do not establish the cause or sequence of the historical first failure.
+
+## Expected behaviour
+
+SWD operations either complete with valid ACK and parity or report an error without corrupting subsequent framing. The initial physical failure should be attributable to a supported cause, not merely recovered from.
+
+## Root cause analysis
+
+**Incomplete:** the initiating physical cause is unknown. Target reset, power or debug-port silence, watchdog reset, AP/XIP stall and SWD framing or timing remain unproven hypotheses. A high ACK alone cannot distinguish them.
+
+Two transport defects were separately fixed. Commit `6c899e1` fixed missing ACK or parity validation on posted and block reads; `05afddf` fixed the invalid-ACK framing cascade. Software fault injection verified error reporting, line recovery and later reconnection without replaying the failed operation. This was not a physical reproduction and does not establish what caused the first ACK. Commit `4f1bd8b` fixed a distinct ELF shared-sector double-erase bug, not the SWD trigger.
+
+On an invalid ACK, `_recover_invalid_ack` drains the possible data and parity phase and performs a line reset before `swd_err` is logged. The normal error log is therefore post-recovery, not a record of the wire or target state at detection.
+
+Subsequent tests included 1,000 DPIDR reads, 1,000 CPUID reads, 1,000 parity-checked block reads and three reset cycles. The restored G2 firmware CRC was verified as `0x3bb09e01`, along with the I2C fixture. These results do not explain the original failure.
+
+## Next steps
+
+1. Coordinate pod-b access with its owner. Preserve the firmware and filesystem; use a bounded read-only or backed-up scratch-sector reproducer before any destructive test. No mass erase.
+2. Pre-arm capture of synchronised SWCLK, SWDIO, nRST and target supply/ground evidence where possible. Record the first invalid ACK at its detection point before recovery, with minimal non-blocking recording that does not perturb wire timing, and retain ordered diagnostic events. Keep the safe drain and line reset intact. Capture relevant DHCSR, DP CTRL/STAT, AP state and reset cause only where safe, without changing target state to collect diagnostics before recording the first error. Label reads obtained after recovery as post-recovery; they do not establish the original state.
+3. Use the captured evidence to distinguish target reset, power or debug-port silence from SWD timing/framing and watchdog or XIP stalls. Record the setup, bounds, sequence and results, including failed reproduction attempts.
+
+## Acceptance criteria
+
+- A physical first failure is captured at invalid-ACK detection before recovery, with a pre-armed waveform and enough ordered evidence to identify the trigger and distinguish the relevant alternatives, or evidence explicitly rules out each alternative claimed to be excluded.
+- The diagnosis connects the observed signal and target state to the failing SWD transaction; any fix addresses that cause and is checked against a bounded reproduction.
+- Firmware and filesystem are preserved or restored and verified. The attempt and evidence are recorded.
+- A workaround, retry or injected ACK alone does not count as a root cause. If the physical failure cannot be reproduced, record the attempt and leave this ticket open.
+
+## Key files
+
+- [SWD robustness plan](../../docs/pod/plan/swd-robustness.md): related reset and diagnostics workstreams.
+- [SWD DAP](../../src/mpy/annealage_pod/debug/swd_dap.py#L170-L212): DP/AP ACK and parity checks; [reset paths](../../src/mpy/annealage_pod/debug/swd_dap.py#L459-L496) log reset and reconnect events.
+- [SWD PIO](../../src/mpy/annealage_pod/debug/swd_pio.py#L253-L321): invalid-ACK recovery and transfers; [block reads](../../src/mpy/annealage_pod/debug/swd_pio.py#L388-L480) check ACK and parity.
+- [Flash plan](../../src/host/pod/flash_plan.py): sector planning for the separate shared-sector fix.
