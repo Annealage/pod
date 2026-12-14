@@ -58,3 +58,15 @@ Subsequent tests included 1,000 DPIDR reads, 1,000 CPUID reads, 1,000 parity-che
 - [SWD DAP](../../src/mpy/annealage_pod/debug/swd_dap.py#L170-L212): DP/AP ACK and parity checks; [reset paths](../../src/mpy/annealage_pod/debug/swd_dap.py#L459-L496) log reset and reconnect events.
 - [SWD PIO](../../src/mpy/annealage_pod/debug/swd_pio.py#L253-L321): invalid-ACK recovery and transfers; [block reads](../../src/mpy/annealage_pod/debug/swd_pio.py#L388-L480) check ACK and parity.
 - [Flash plan](../../src/host/pod/flash_plan.py): sector planning for the separate shared-sector fix.
+
+## 2026-12-14 revalidation
+
+A new incident used a stale `mcp__pod_dut_flash` server predating `4f1bd8b`. The pod logs `pod-b-20261214T011017.695568Z.log` and `pod-b-20261214T011114.291189Z.log` show the old per-segment `flash_stream` flow: successful segments at `0x60000000`, `0x60001000` and `0x6000c000`, each followed by SYSRESETREQ and resume. Erasing `0x6000c000` covered the whole 4 KiB sector, including the not-yet-written text segment beginning at `0x6000c400`. No fourth stream appears in the log.
+
+Events 25391–25396 record the third SYSRESETREQ and reconnect, including `read_dp 0x0: ack=7` at 25394, followed by `flm_end halted=0`. Event 25397 reports `write_ap 0x4: ack=7` 2,537 ms after that end. A second old-path attempt completed its first 512-byte segment, then event 25435 reported `write_ap 0x0: ack=7`. The records establish old-server selection and exposure of a partial image; they do not establish that executing that image caused the physical ACK failure. No waveform was captured and the initiating cause remains open.
+
+Disk space was reported full during separate builds. Neither flash result reported `ENOSPC`, and capacity was available during recovery.
+
+After holding the DUT in place, a newly launched sector-safe server flashed the peer-requested final-on-2 firmware's matching HEX in one verified transaction, without mass erase. The 146 unique sectors ended at `0x6009c000`. ELF SHA256: `c26b96ac78f4b862d2bc29e7e82d5faf312af55c4f3b0e21d2fbab1da1b52c97`; HEX SHA256: `c4f745271b46a04575ed67151598d48ac3acf599ead0db2b53c80ed12681d51d`.
+
+The DUT booted MicroPython `v1.30.0-preview` dated 2026-12-14. CPU-side CRCs `0x707a6f1a`, `0x2db73162` and `0x401901f8` matched the three addressed ranges. LittleFS was accessible, I2C scan returned `[66]`, the `i^0x5a` fixture check matched, and the fixture was released.
