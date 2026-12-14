@@ -206,7 +206,8 @@ The flashing operations run the generic CMSIS-FLM algorithm in target SRAM
   (request byte, raw ACK bits, retry count) before `_recover_invalid_ack`
   drains the line; `detection` is that record or None. Off by default: nothing
   captures unless this entry point is called. Host surface: `pod bench
-  swd-trace` / `bench_swd_trace`. See `plan/swd-trace.md`.
+  swd-trace` / `bench_swd_trace`. User guide: `swd-trace.md`; design:
+  `plan/swd-trace.md`.
 
 Single-shot register/memory peek-poke (the host `read_reg`/`write_reg`/
 `read_mem`/`write_mem` and their MCP/CLI tools drive these). Unlike `gdb_serve`,

@@ -130,7 +130,7 @@ builds the program, allocates the buffer, and activates the SM/DMA without
 waiting; `finish()` runs the bounded wait (DMA or polled) and returns the same
 result dict. Use the split form when you need to bracket other work between
 arming the capture and collecting it, e.g. `ops.swd_trace` traces the SWD lines
-around one SWD operation (see `plan/swd-trace.md`). `la_capture`/`la_stream`
+around one SWD operation (user guide `swd-trace.md`). `la_capture`/`la_stream`
 keep using the blocking `capture()`. Teardown removes only this analyser's
 program (`remove_program`), never the whole block, so a co-tenant on another
 SM of PIO0 (the SPI target on sm0) keeps its program.
@@ -150,7 +150,8 @@ SM of PIO0 (the SPI target on sm0) keeps its program.
   result also carries the diaglog events since the trace mark and the
   detection-time record. CLI `pod bench swd-trace <label> [--action
   sysreset|halt|info] [--pins 13-15] [--rate 12.5e6] [--depth N] [--out
-  trace.vcd]`; MCP tool `bench_swd_trace`. See `plan/swd-trace.md`.
+  trace.vcd]`; MCP tool `bench_swd_trace`. User guide: `swd-trace.md`; design:
+  `plan/swd-trace.md`.
 
 ## Using the logic analyser
 

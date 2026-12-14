@@ -35,6 +35,7 @@ Wi-Fi), [hardware-setup.md](hardware-setup.md) (DUT wiring + pinout), and
 | Use the Pod CLI, Python client, or MCP server | [src/host/README.md](../../src/host/README.md) |
 | Flash, debug, GDB, or set data watchpoints on a DUT | [debug-stack.md](debug-stack.md) |
 | Capture signals with the logic analyser | [logic-analyser.md](logic-analyser.md) |
+| Diagnose intermittent SWD failures (ack=7, framing, reset reconnect) | [swd-trace.md](swd-trace.md) |
 | Use the Pod as an I2C target, or drive GPIO / read ADC | [peripherals.md](peripherals.md) |
 | Drive a dev board with a built-in programmer (Nucleo, CMSIS-DAP) with no pod | [howto.md](howto.md#drive-a-dev-board-with-no-pod) |
 | See the capability list and what is shipping vs landing | [website-features.md](../website-features.md) |

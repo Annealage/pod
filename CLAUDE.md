@@ -54,6 +54,10 @@ and naming conventions.
   including the live Wi-Fi capture round-trip (LA on PIO0; the earlier hang was
   the LA colliding with CYW43 Wi-Fi on PIO2). Includes DUT wiring + usage and the
   authoritative PIO block map (`pio_arbiter.PIO_MAP`).
+- `docs/pod/swd-trace.md`: the off-by-default SWD line trace (`pod bench swd-trace` /
+  `bench_swd_trace`). Captures the SWD wires around one SWD operation and records
+  the first invalid ACK at detection before recovery; how to use it for
+  intermittent-SWD diagnosis and for checking new SWD routines or flash algorithms.
 - `src/host/README.md`: usage of the host `pod` tooling - the CLI, the `Pod`
   Python client, the MCP server, and the discover/register/flash/reset/read
   workflow over Wi-Fi.

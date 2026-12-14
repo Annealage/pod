@@ -57,6 +57,9 @@ addresses the device under test, and `pod bench <verb>` drives the pod's instrum
 tool `dut_flash` is `pod dut flash`, `bench_la` is `pod bench la`, `bench_swd_trace` is
 `pod bench swd-trace`.
 
+For diagnosing intermittent SWD failures with `pod bench swd-trace`, see the
+[SWD line trace guide](../../docs/pod/swd-trace.md).
+
 The pod itself:
 
 ```
