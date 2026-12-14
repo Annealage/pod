@@ -2433,3 +2433,89 @@ class TestResetDut:
         with pytest.raises(ValueError, match="hold_ms"):
             pod.reset_dut(mode, hold_ms=hold_ms)
         fake_runner.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["conn", "connection"])
+def test_entry_direct_usb_uses_tty_without_pod(field, monkeypatch, tmp_path):
+    monkeypatch.setenv("ANNEALAGE_POD_LOCK_DIR", str(tmp_path))
+    tty = "/dev/serial/by-id/direct"
+    runner = MagicMock(return_value=SimpleNamespace(returncode=0, stdout="ok", stderr=""))
+    pod = Pod.from_entry({"addr4": "10.0.0.1",
+                          "dut": {"usb": {field: "agent-direct", "tty": tty}}},
+                         runner=runner)
+    monkeypatch.setattr(pod, "attached_ports", lambda: pytest.fail("USB/IP queried"))
+    monkeypatch.setattr(pod, "usbip_attach", lambda **kw: pytest.fail("USB/IP attached"))
+    assert pod.dut_tty() == tty
+    assert pod.dut_exec("print(1)")["tty"] == tty
+    assert runner.call_args.args[0] == ["mpremote", "connect", tty, "resume", "exec", "print(1)"]
+
+
+@pytest.mark.parametrize("method", ["dut_tty", "dut_exec"])
+def test_entry_direct_usb_missing_tty_refuses_before_pod(method, monkeypatch):
+    from pod.routes import RouteError
+    pod = Pod.from_entry({"addr4": "10.0.0.1",
+                          "dut": {"usb": {"connection": "agent-direct"}}})
+    monkeypatch.setattr(pod, "attached_ports", lambda: pytest.fail("USB/IP queried"))
+    with pytest.raises(RouteError, match="tty"):
+        getattr(pod, method)(*(["x"] if method == "dut_exec" else []))
+
+
+def test_host_session_holds_tty_lock_until_close(monkeypatch, tmp_path):
+    from pod.client import PodConflictError
+    monkeypatch.setenv("ANNEALAGE_POD_LOCK_DIR", str(tmp_path))
+    pod = Pod.detached()
+    session = MagicMock()
+    monkeypatch.setattr(pod, "_open_session", lambda *a, **kw: session)
+    monkeypatch.setattr(pod, "_dut_exec_on", lambda *a, **kw: {
+        "returncode": 0, "stdout": "", "stderr": "", "transport_error": False})
+    opened = pod.open_session(device="/dev/serial/by-id/direct")
+    with pytest.raises(PodConflictError):
+        pod.direct_exec("/dev/serial/by-id/direct", "x")
+    opened.close()
+    assert pod.direct_exec("/dev/serial/by-id/direct", "x")["returncode"] == 0
+
+
+def test_entry_top_level_direct_route_overrides_forwarded_usb(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANNEALAGE_POD_LOCK_DIR", str(tmp_path))
+    tty = "/dev/serial/by-id/override"
+    runner = MagicMock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    pod = Pod.from_entry({"addr4": "10.0.0.1",
+                          "usb": {"via": "agent-direct", "tty": tty},
+                          "dut": {"usb": {"conn": "pod-host", "tty": "/dev/wrong"}}},
+                         runner=runner)
+    monkeypatch.setattr(pod, "attached_ports", lambda: pytest.fail("USB/IP queried"))
+    assert pod.dut_tty() == tty
+    assert pod.dut_exec("x")["tty"] == tty
+
+
+def test_stopped_session_releases_tty_for_another_client(monkeypatch, tmp_path):
+    import threading
+    from pod.client import PodConflictError
+    from pod.session import ReplSession
+
+    monkeypatch.setenv("ANNEALAGE_POD_LOCK_DIR", str(tmp_path))
+    drop = threading.Event()
+
+    class Serial:
+        def read(self, size):
+            assert drop.wait(2)
+            raise OSError("disconnected")
+
+    transport = SimpleNamespace(serial=Serial(), close=lambda: None)
+    monkeypatch.setattr(ReplSession, "_make_transport", lambda self: transport)
+    tty = "/dev/serial/by-id/direct"
+    first = Pod.detached()
+    second = Pod.detached()
+    monkeypatch.setattr(second, "_dut_exec_on", lambda *a, **kw: {
+        "returncode": 0, "stdout": "", "stderr": "", "transport_error": False})
+    session = first.open_session(device=tty, reconnect=False)
+    try:
+        with pytest.raises(PodConflictError):
+            second.direct_exec(tty, "x")
+        drop.set()
+        session._thread.join(timeout=2)
+        assert not session.running
+        assert second.direct_exec(tty, "x")["returncode"] == 0
+    finally:
+        drop.set()
+        session.close()

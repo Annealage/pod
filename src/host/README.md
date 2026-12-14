@@ -87,8 +87,8 @@ The device under test:
 pod dut identify <label> [--dut-* ...] [--adopt]   show / set / verify the wired DUT
 pod dut open <label> [device] [--recover] [--log FILE] [--mount DIR] [--exec CODE] [--cp SRC DST]
                                       persistent session on the DUT's CDC tty. Omit the device to
-                                      bring the USB/IP link up and use the tty it returns, which
-                                      activates the pod USB host and can disturb its Wi-Fi.
+                                      use the configured USB route: a direct tty, or USB/IP for
+                                      a pod route (which can disturb the pod's Wi-Fi).
                                       --recover un-sticks a DUT latched in raw mode (Ctrl-C +
                                       Ctrl-B) before connecting. Setup chained with --exec/--cp/
                                       --soft-reset runs on the DUT, not the pod
@@ -192,6 +192,19 @@ pod route nucleo-h5 instruments pod --pod lab1     # borrow lab1's gpio / adc / 
 
 Each channel of a registry entry has a route: `debug` (`pod` or `pyocd`), `uart` (`pod` or `tty`), `usb` (`pod` or `agent-direct`) and `instruments` (`pod`, optionally another pod's label, or `none`). A channel with no route uses the pod, so registered pods need no change; a pod can also route just its UART to a host tty (`pod route lab1 uart tty --tty /dev/serial/by-id/...`). `pod exec`, `pod mount` and the other pod-side verbs refuse an entry with no pod.
 
+For a DUT connected directly to this host, register its stable USB/CDC tty:
+
+```bash
+pod route <label> usb agent-direct --tty /dev/serial/by-id/...
+```
+
+`pod dut exec` and `pod dut open`, the MCP `dut_exec` and `dut_open` tools,
+and registry-backed Python clients use that tty without starting the pod USB
+host. A direct route without a configured tty is an error, not a fallback to
+the pod USB host. Supply a tty with the command above, or pass an explicit
+`device` to MCP `dut_open` (the CLI also accepts `pod dut open <label> <device>`).
+The explicit device can be used even when the direct route has no registered tty.
+
 Limits: a `flash_algorithm` that isn't the pack's default for the flash address can't be selected in pyOCD, so `flash`/`erase` refuse it and that board stays on a pod. Probes that reset the target when a session closes (ST-LINK) only hold a `halt` for the life of the process, so a halt holds across MCP calls but not across separate CLI invocations. Host-attached probes and ttys are guarded by a host-local lock that names the holder; `force` bypasses it.
 
 ## DUT-facing peripherals
@@ -232,11 +245,11 @@ The host Python client is `pod.client.Pod`. A short example and implementation d
 
 `pod-mcp` exposes the pod, DUT, and bench operations to an MCP client over local stdio. Connect it using the client-specific commands above. A typical agent loop is: edit DUT firmware, call `dut_flash`, call `dut_reset`, then observe with `dut_open` and `session_send` or exercise the DUT with a `bench_` tool.
 
-Use `pod_open` or `dut_open` for a persistent REPL connection; the `session_*` tools operate on the returned session id. `dut_open` can bring up the USB/IP link when no DUT device is supplied. `pod_info` reports this process's open sessions, not sessions held by other MCP server processes.
+Use `pod_open` or `dut_open` for a persistent REPL connection; the `session_*` tools operate on the returned session id. With no explicit `device`, `dut_open` uses the configured USB route: a direct tty or, for a pod route, the USB/IP link. `pod_info` reports this process's open sessions, not sessions held by other MCP server processes.
 
 For session ownership, reconnect and mount behavior, and host-side architecture, see the [host tooling architecture/reference](../../docs/pod/host-tooling-reference.md#persistent-sessions).
 
-Only `dut_link(action="up")` activates the pod's USB host, which may disturb its Wi-Fi management connection. The `status` action starts nothing.
+`dut_link(action="up")` explicitly activates the pod's USB host, which may disturb its Wi-Fi management connection. A pod-routed DUT open or exec can also activate it; the `status` action starts nothing.
 
 **DUT REPL silent or stuck?** Try `pod dut open <label> <tty> --recover` to send Ctrl-C/Ctrl-B without resetting. If the DUT is silent, host ModemManager may be toggling DTR; run `sudo pod install-udev` and reattach. For a wedged DUT, try `pod dut reset <label>`; see the [recovery guide](../../docs/pod/troubleshooting.md) for the escalation ladder.
 

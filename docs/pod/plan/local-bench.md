@@ -25,7 +25,7 @@ Examples:
 "pod-b": {
   "hostname": "annealage-pod-8b97a.local", "fingerprint": "8e495826ee18b97a",
   "uart": {"via": "tty", "tty": "/dev/serial/by-id/usb-alelec_USB2CAN_997ee163d2a92530-if00"},
-  "dut": {"target_family": "MIMXRT1052xxxxB", "usb": {"conn": "agent-direct"}}
+  "dut": {"target_family": "MIMXRT1052xxxxB", "usb": {"conn": "agent-direct", "tty": "/dev/serial/by-id/usb-MicroPython_..."}}
 }
 
 "nucleo-h5": {
@@ -73,8 +73,10 @@ A route that bypasses the pod bypasses the pod's holder record. Every host-local
 ## Registration
 
 - Pods: unchanged. `pod register` / `register_pod` discovers via mDNS and writes the entry.
-- Route overrides: `pod route <label> uart tty --tty <by-id>` (and `debug pyocd --uid <uid>`, `instruments pod --pod <label>`).
+- Route overrides: `pod route <label> uart tty --tty <by-id>` (and `debug pyocd --uid <uid>`, `instruments pod --pod <label>`). Register a direct DUT USB tty with `pod route <label> usb agent-direct --tty /dev/serial/by-id/...`.
 - Local benches: `pod local add <label> --family .. --pyocd <uid> [--uart-tty ..] [--usb-tty ..]`, or `--from-mpy-dev <name>` to take the probe serial and ttys from the `mpy-dev` registry (it already links `nucleo-h5` to `nucleo-h5-linked`).
+
+A declared direct USB route without a tty is an error for DUT exec/open, not a fallback to the pod USB host. MCP `dut_open` accepts an explicit `device` even without a registered tty; the CLI accepts `pod dut open <label> <device>`.
 
 ## Phases and gates
 

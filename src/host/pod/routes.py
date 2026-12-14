@@ -31,20 +31,29 @@ class RouteError(ValueError):
     """A route declaration is malformed or names an unknown route."""
 
 
+def _nested_usb_route(entry: dict) -> Optional[str]:
+    usb = (entry.get("dut") or {}).get("usb") or {}
+    conn, connection = usb.get("conn"), usb.get("connection")
+    if conn and connection and conn != connection:
+        raise RouteError("dut.usb.conn and dut.usb.connection conflict")
+    return conn or connection
+
+
 def route(entry: dict, channel: str) -> dict:
     """Return the resolved route for a channel as a dict with a ``via`` key.
 
     Extra keys (``uid``, ``tty``, ``baud``, ``pod``) are carried from the
-    declaration. ``usb`` is read from the entry's ``dut.usb.conn`` when no
-    top-level ``usb`` route is declared.
+    declaration. ``usb`` is read from ``dut.usb.conn`` or
+    ``dut.usb.connection`` when no top-level route is declared.
     """
     if channel not in _ROUTES:
         raise RouteError("unknown channel %r (expected one of %s)"
                          % (channel, ", ".join(CHANNELS)))
     declared = entry.get(channel)
-    if channel == "usb" and declared is None:
-        conn = ((entry.get("dut") or {}).get("usb") or {}).get("conn")
-        declared = {"via": conn} if conn else None
+    if channel == "usb":
+        nested = _nested_usb_route(entry)
+        if declared is None:
+            declared = {"via": nested} if nested else None
     if declared is None:
         return {"via": "pod"}
     if not isinstance(declared, dict) or "via" not in declared:
@@ -80,8 +89,17 @@ def instruments_pod(entry: dict, label: str) -> Optional[str]:
 
 
 def dut_direct_tty(entry: dict) -> Optional[str]:
-    """The host serial device of a DUT whose USB is plugged into the host."""
-    usb = (entry.get("dut") or {}).get("usb") or {}
-    if route(entry, "usb")["via"] == "agent-direct":
-        return usb.get("tty")
-    return None
+    """Return the configured host tty for a direct USB route, if any."""
+    resolved = route(entry, "usb")
+    if resolved["via"] != "agent-direct":
+        return None
+    tty = resolved.get("tty")
+    if not tty and _nested_usb_route(entry) == "agent-direct":
+        tty = ((entry.get("dut") or {}).get("usb") or {}).get("tty")
+    if not tty:
+        raise RouteError(
+            "agent-direct USB has no tty configured; run "
+            "pod route <label> usb agent-direct --tty /dev/serial/by-id/... "
+            "or provide device to MCP dut_open"
+        )
+    return tty

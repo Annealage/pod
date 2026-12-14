@@ -36,7 +36,7 @@ from pod.registry import (
 from pod.client import Pod, PodExecError, PodConflictError, LocalBenchError
 from pod import uart
 from pod.backend import debug_backend
-from pod.routes import instruments_pod, route
+from pod.routes import dut_direct_tty, instruments_pod, is_local_bench, route
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ def _add_stream_flags(p, subject):
 
 
 def _parse_usb(spec):
-    """'f055:9802/pod-host' -> {'vid','pid','connection'}."""
+    """'f055:9802/pod-host' -> {'vid','pid','conn'}."""
     usb_part, _, conn = spec.partition("/")
     vid_s, _, pid_s = usb_part.partition(":")
     out = {}
@@ -149,7 +149,7 @@ def _parse_usb(spec):
     if pid_s:
         out["pid"] = "0x%04x" % int(pid_s, 16)
     if conn:
-        out["connection"] = conn
+        out["conn"] = conn
     return out
 
 
@@ -198,7 +198,8 @@ def _print_dut_fields(declared, pad):
             print(f"{pad}{k}: {v}")
     usb = declared.get("usb")
     if usb:
-        conn = f" ({usb['connection']})" if usb.get("connection") else ""
+        value = usb.get("conn") or usb.get("connection")
+        conn = f" ({value})" if value else ""
         print(f"{pad}usb: {usb.get('vid', '?')}:{usb.get('pid', '?')}{conn}")
     repl = declared.get("repl")
     if repl:
@@ -750,19 +751,22 @@ def cmd_dut_open(args):
     over the tty first, to un-stick a DUT latched in raw REPL mode, and
     prints the machine-readable result (ok, recovered, prompt_seen, was_raw).
 
-    With no device the USB/IP link is brought up and the tty it returns is
-    used, so one command is enough; that activates the pod USB host, which can
-    disturb the pod's Wi-Fi.
+    With no device, use the declared direct tty or bring up the pod-host
+    USB/IP link. The latter activates the pod USB host and can disturb Wi-Fi.
     """
     entry = _require_pod(args.label)
-    pod = Pod.from_entry(entry)
+    pod = Pod.detached() if is_local_bench(entry) else Pod.from_entry(entry)
     # Blank is absent, not a device: the session layer falls back to the pod's
     # own socket REPL when given no device, so an empty argument would quietly
     # open a POD session from a command line that says dut.
     device = (args.device or "").strip() or None
     if device is None:
         try:
-            device = pod.dut_tty()
+            device = dut_direct_tty(entry)
+            if not device:
+                if is_local_bench(entry):
+                    raise LocalBenchError("this entry is a local bench with no pod")
+                device = pod.dut_tty()
         except Exception as exc:  # noqa: BLE001 - surfaced to the operator
             print("dut open: %s" % exc, file=sys.stderr)
             return 1
@@ -775,13 +779,16 @@ def cmd_dut_open(args):
 
 
 def cmd_dut_exec(args):
-    """Run MicroPython on the DUT (ensures the USB/IP link, attaches, runs
-    over mpremote, each call from scratch). Prefer `pod dut open` for more
-    than a single call.
-    """
+    """Run MicroPython on the DUT using its configured USB route."""
     entry = _require_pod(args.label)
     try:
-        res = Pod.from_entry(entry).dut_exec(args.code)
+        if is_local_bench(entry):
+            tty = dut_direct_tty(entry)
+            if not tty:
+                raise LocalBenchError("this entry is a local bench with no pod")
+            res = Pod.detached().direct_exec(tty, args.code)
+        else:
+            res = Pod.from_entry(entry).dut_exec(args.code)
     except Exception as exc:  # noqa: BLE001 - surfaced to the operator
         print(f"dut exec failed: {exc}", file=sys.stderr)
         return 1
@@ -959,7 +966,16 @@ def cmd_dut_identify(args):
         new_repl = block.pop("repl", None)
         declared.update(block)
         if new_usb:
-            declared.setdefault("usb", {}).update(new_usb)
+            usb = declared.setdefault("usb", {})
+            prior_routes = (usb.get("conn"), usb.get("connection"))
+            if (new_usb.get("conn") == "agent-direct"
+                    and not (any(prior_routes)
+                             and all(not value or value == "agent-direct"
+                                     for value in prior_routes))):
+                usb.pop("tty", None)
+            if "conn" in new_usb:
+                usb.pop("connection", None)
+            usb.update(new_usb)
         if new_repl:
             declared.setdefault("repl", {}).update(new_repl)
         if new_wiring:
@@ -1530,13 +1546,11 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
                     "Ctrl-C interrupts the DUT; Ctrl-D / EOF exits, leaving "
                     "it running. --recover un-sticks a DUT latched in raw "
                     "REPL mode (Ctrl-C then Ctrl-B over the tty) first. With "
-                    "no device the USB/IP link is brought up and its tty used, "
-                    "which activates the pod USB host and can disturb the pod's "
-                    "Wi-Fi; pass a device to skip that.")
+                    "no device, the declared direct tty is used; pod-host "
+                    "routes bring up USB/IP, which can disturb pod Wi-Fi.")
     p.add_argument("label")
     p.add_argument("device", nargs="?",
-                   help="DUT CDC tty (e.g. /dev/ttyACM0). Omit to bring the "
-                        "USB/IP link up and use the tty it returns.")
+                   help="DUT CDC tty. Omit to use the configured USB route.")
     p.add_argument("--recover", action="store_true",
                    help="Un-stick a raw-REPL-latched DUT before connecting")
     p.add_argument("--settle", type=float, default=0.4,
@@ -1547,7 +1561,7 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
 
     # dut exec
     p = dut_sub.add_parser(
-        "exec", help="Run MicroPython on the DUT (ensure link + attach + mpremote)")
+        "exec", help="Run MicroPython on the DUT over its configured USB route")
     p.add_argument("label")
     p.add_argument("code", help="MicroPython code string to run on the DUT")
 

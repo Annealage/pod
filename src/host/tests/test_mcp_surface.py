@@ -1676,3 +1676,115 @@ class TestBusyNamesTheHolder:
         body = self._body(self._call("pod_exec", {"label": "lab", "code": "x"}))
         assert body["kind"] == "pod_exec_failed"
         assert body["held_by"] is None
+
+
+@pytest.mark.parametrize("field", ["conn", "connection"])
+@pytest.mark.parametrize("operation", ["exec", "open"])
+def test_direct_usb_handlers_do_not_touch_pod(field, operation, monkeypatch):
+    tty = "/dev/serial/by-id/dut"
+    entry = {"addr4": "10.0.0.1",
+             "dut": {"usb": {field: "agent-direct", "tty": tty}}}
+    monkeypatch.setattr(m, "get_pod", lambda label: entry)
+    monkeypatch.setattr(m, "_pod_for", lambda label: pytest.fail("pod accessed"))
+    detached = MagicMock()
+    detached.direct_exec.return_value = {"tty": tty, "returncode": 0}
+    monkeypatch.setattr(m.Pod, "detached", lambda: detached)
+    opened = MagicMock(return_value={"device": tty})
+    monkeypatch.setattr(m, "_open_session", opened)
+    if operation == "exec":
+        assert m.handle_dut_exec("lab", "x")["via"] == "direct"
+        detached.direct_exec.assert_called_once_with(tty, "x")
+    else:
+        assert m.handle_dut_open("lab")["device"] == tty
+        assert opened.call_args.kwargs["device"] == tty
+
+
+@pytest.mark.parametrize("operation", ["exec", "open"])
+def test_missing_direct_tty_refuses_without_pod(operation, monkeypatch):
+    from pod.routes import RouteError
+    monkeypatch.setattr(m, "get_pod", lambda label: {
+        "addr4": "10.0.0.1", "dut": {"usb": {"connection": "agent-direct"}}})
+    monkeypatch.setattr(m, "_pod_for", lambda label: pytest.fail("pod accessed"))
+    with pytest.raises(RouteError, match="tty"):
+        if operation == "exec":
+            m.handle_dut_exec("lab", "x")
+        else:
+            m.handle_dut_open("lab")
+
+
+def test_open_explicit_device_overrides_missing_direct_tty(monkeypatch):
+    monkeypatch.setattr(m, "get_pod", lambda label: {
+        "dut": {"usb": {"conn": "agent-direct"}}})
+    monkeypatch.setattr(m, "_pod_for", lambda label: pytest.fail("pod accessed"))
+    opened = MagicMock(return_value={"device": "/dev/chosen"})
+    monkeypatch.setattr(m, "_open_session", opened)
+    assert m.handle_dut_open("lab", device="/dev/chosen")["device"] == "/dev/chosen"
+    assert opened.call_args.kwargs["device"] == "/dev/chosen"
+
+
+def test_open_reuses_session_even_when_direct_tty_missing(monkeypatch):
+    tty = "/dev/serial/by-id/held"
+    session = _fake_session()
+    session.connected = True
+    sid = m._session_id("lab", tty)
+    m._SESSIONS[sid] = {"session": session, "label": "lab",
+                        "device": tty, "log_path": "/tmp/held"}
+    monkeypatch.setattr(m, "get_pod", lambda label: {
+        "dut": {"usb": {"conn": "agent-direct"}}})
+    monkeypatch.setattr(m, "_pod_for", lambda label: pytest.fail("pod accessed"))
+    assert m.handle_dut_open("lab")["already_open"] is True
+
+
+@pytest.mark.parametrize("operation", ["exec", "other-open", "recover"])
+def test_stopped_session_output_survives_unrelated_dut_operations(
+        operation, monkeypatch, tmp_path):
+    from pod.client import Pod
+    from pod.session import ReplSession
+
+    monkeypatch.setenv("ANNEALAGE_POD_LOCK_DIR", str(tmp_path))
+    tty = "/dev/serial/by-id/dut"
+    entry = {"usb": {"via": "agent-direct", "tty": tty}}
+    monkeypatch.setattr(m, "get_pod", lambda label: entry)
+    monkeypatch.setattr(m, "_pod_for", lambda label: pytest.fail("pod accessed"))
+    drop = threading.Event()
+
+    class Serial:
+        first = True
+
+        def read(self, size):
+            if self.first:
+                self.first = False
+                return b"buffered output\n"
+            assert drop.wait(2)
+            raise OSError("disconnected")
+
+    transport = SimpleNamespace(serial=Serial(), close=lambda: None)
+    monkeypatch.setattr(ReplSession, "_make_transport", lambda self: transport)
+    dead = Pod.detached().open_session(device=tty, reconnect=False)
+    sid = m._session_id("lab", tty)
+    m._SESSIONS[sid] = {"session": dead, "label": "lab",
+                        "device": tty, "log_path": "/tmp/held"}
+    drop.set()
+    dead._thread.join(timeout=2)
+    assert not dead.running
+    assert "buffered output" in m.handle_session_read(sid)["text"]
+
+    monkeypatch.setattr(Pod, "_dut_exec_on", lambda *a, **kw: {
+        "returncode": 0, "stdout": "", "stderr": "", "transport_error": False})
+    monkeypatch.setattr(Pod, "_recover_dut_repl_on", lambda *a, **kw: {"ok": True})
+    fresh = MagicMock()
+    fresh.running, fresh.target, fresh.mounted = True, tty, False
+    monkeypatch.setattr(Pod, "_open_session", lambda *a, **kw: fresh)
+
+    if operation == "exec":
+        assert m.handle_dut_exec("lab", "x")["via"] == "direct"
+    elif operation == "other-open":
+        m.handle_dut_open("lab", device="/dev/other")
+        fresh.close()
+    else:
+        assert m.handle_dut_open("lab", recover=True)["recover"]["ok"] is True
+        assert m._SESSIONS[sid]["session"] is fresh
+        fresh.close()
+    if operation != "recover":
+        assert "buffered output" in m.handle_session_read(sid)["text"]
+        m.handle_session_close(sid)

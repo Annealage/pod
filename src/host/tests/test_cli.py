@@ -509,3 +509,98 @@ class TestInstallUdev:
         body = target.read_text()
         assert 'ENV{ID_MM_DEVICE_IGNORE}="1"' in body
         assert 'ATTR{idVendor}=="f055"' in body
+
+
+def test_usb_declaration_uses_conn_and_displays_legacy(capsys):
+    assert cli._parse_usb("f055:9802/agent-direct") == {
+        "vid": "0xf055", "pid": "0x9802", "conn": "agent-direct"}
+    for key in ("conn", "connection"):
+        cli._print_dut_fields({"usb": {key: "agent-direct"}}, "")
+        assert "(agent-direct)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("verb", ["exec", "open"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_local_direct_dut_commands_never_connect_pod(verb, missing, monkeypatch):
+    tty = "/dev/serial/by-id/local"
+    entry = {"usb": {"via": "agent-direct", **({} if missing else {"tty": tty})}}
+    monkeypatch.setattr(cli, "_require_pod", lambda label: entry)
+    monkeypatch.setattr(cli.Pod, "from_entry",
+                        lambda *a: pytest.fail("pod instantiated"))
+    detached = MagicMock()
+    detached.direct_exec.return_value = {"stdout": "", "returncode": 0}
+    monkeypatch.setattr(cli.Pod, "detached", lambda: detached)
+    stream = MagicMock(return_value=0)
+    monkeypatch.setattr(cli, "_stream_session", stream)
+    args = SimpleNamespace(label="lab", code="x", device=None, recover=False)
+    result = getattr(cli, "cmd_dut_" + verb)(args)
+    assert result == (1 if missing else 0)
+    detached.dut_tty.assert_not_called()
+    if missing:
+        detached.direct_exec.assert_not_called()
+        stream.assert_not_called()
+    elif verb == "exec":
+        detached.direct_exec.assert_called_once_with(tty, "x")
+    else:
+        assert stream.call_args.kwargs["device"] == tty
+
+
+def test_local_open_explicit_device_overrides_missing_route(monkeypatch):
+    monkeypatch.setattr(cli, "_require_pod",
+                        lambda label: {"usb": {"via": "agent-direct"}})
+    monkeypatch.setattr(cli.Pod, "detached", lambda: MagicMock())
+    stream = MagicMock(return_value=0)
+    monkeypatch.setattr(cli, "_stream_session", stream)
+    assert cli.cmd_dut_open(SimpleNamespace(label="lab", device="/dev/chosen",
+                                           recover=False)) == 0
+    assert stream.call_args.kwargs["device"] == "/dev/chosen"
+
+
+@pytest.mark.parametrize("verb", ["exec", "open"])
+def test_pod_host_dut_commands_keep_existing_transport(verb, monkeypatch):
+    entry = {"addr4": "10.0.0.1", "dut": {"usb": {"conn": "pod-host"}}}
+    monkeypatch.setattr(cli, "_require_pod", lambda label: entry)
+    pod = MagicMock()
+    pod.dut_tty.return_value = "/dev/forwarded"
+    pod.dut_exec.return_value = {"stdout": "", "returncode": 0}
+    monkeypatch.setattr(cli.Pod, "from_entry", lambda entry: pod)
+    stream = MagicMock(return_value=0)
+    monkeypatch.setattr(cli, "_stream_session", stream)
+    args = SimpleNamespace(label="lab", code="x", device=None, recover=False)
+    assert getattr(cli, "cmd_dut_" + verb)(args) == 0
+    if verb == "exec":
+        pod.dut_exec.assert_called_once_with("x")
+    else:
+        pod.dut_tty.assert_called_once_with()
+        assert stream.call_args.kwargs["device"] == "/dev/forwarded"
+
+
+@pytest.mark.parametrize("old_route,spec,expected_route,keep_tty", [
+    ("pod-host", "f055:9802/agent-direct", {"conn": "agent-direct"}, False),
+    ("pod-host", "f055:9802", {"connection": "pod-host"}, True),
+    ("agent-direct", "f055:9802/agent-direct", {"conn": "agent-direct"}, True),
+    ("agent-direct", "f055:9802", {"connection": "agent-direct"}, True),
+    (None, "f055:9802/agent-direct", {"conn": "agent-direct"}, False),
+])
+def test_identify_updates_usb_without_conflicting_legacy_fields(
+        old_route, spec, expected_route, keep_tty, monkeypatch):
+    from pod.registry import get_pod, set_pod
+    usb = {"tty": "/dev/old", "other": "preserved"}
+    if old_route:
+        usb["connection"] = old_route
+    set_pod("lab", {"addr4": "10.0.0.1", "dut": {
+        "usb": usb, "board": "preserved"}})
+    monkeypatch.setattr(sys, "argv", [
+        "pod", "dut", "identify", "lab", "--no-probe", "--dut-usb", spec])
+    assert main() == 0
+    dut = get_pod("lab")["dut"]
+    expected = {"vid": "0xf055", "pid": "0x9802", "other": "preserved",
+                **expected_route}
+    if keep_tty:
+        expected["tty"] = "/dev/old"
+    assert dut["usb"] == expected
+    assert dut["board"] == "preserved"
+    if expected_route.get("conn") == "agent-direct" and not keep_tty:
+        from pod.routes import RouteError, dut_direct_tty
+        with pytest.raises(RouteError, match="tty"):
+            dut_direct_tty(get_pod("lab"))

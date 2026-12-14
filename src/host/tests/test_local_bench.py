@@ -23,8 +23,28 @@ class TestRoutes:
         for channel in ("debug", "uart", "instruments"):
             assert route(POD_ENTRY, channel) == {"via": "pod"}
 
-    def test_usb_route_reads_the_dut_usb_block(self):
-        assert route(POD_ENTRY, "usb")["via"] == "agent-direct"
+    @pytest.mark.parametrize("usb", [
+        {"conn": "agent-direct"},
+        {"connection": "agent-direct"},
+        {"conn": "agent-direct", "connection": "agent-direct"},
+        {"conn": "", "connection": "agent-direct"},
+        {"conn": "agent-direct", "connection": ""},
+    ])
+    def test_usb_route_reads_the_dut_usb_block(self, usb):
+        assert route({"dut": {"usb": usb}}, "usb") == {"via": "agent-direct"}
+
+    @pytest.mark.parametrize("top_level", [None, {"via": "pod-host"}])
+    def test_conflicting_nested_usb_routes_are_rejected(self, top_level):
+        entry = {"dut": {"usb": {"conn": "pod-host", "connection": "agent-direct"}}}
+        if top_level is not None:
+            entry["usb"] = top_level
+        with pytest.raises(RouteError, match="conn.*connection.*conflict"):
+            route(entry, "usb")
+
+    def test_top_level_usb_route_overrides_nested_route(self):
+        entry = {"usb": {"via": "pod-host"},
+                 "dut": {"usb": {"connection": "agent-direct", "tty": "/dev/direct"}}}
+        assert route(entry, "usb") == {"via": "pod-host"}
 
     def test_declared_route_keeps_its_fields(self):
         entry = dict(POD_ENTRY, uart={"via": "tty", "tty": "/dev/x", "baud": 9600})
@@ -625,3 +645,42 @@ class TestDirectUsb:
         assert dut_direct_tty(direct) == "/dev/x"
         assert dut_direct_tty(forwarded) is None
         assert dut_direct_tty({}) is None
+
+    @pytest.mark.parametrize("field", ["conn", "connection"])
+    def test_nested_direct_tty(self, field):
+        from pod.routes import dut_direct_tty
+        assert dut_direct_tty({"dut": {"usb": {
+            field: "agent-direct", "tty": "/dev/serial/by-id/direct",
+        }}}) == "/dev/serial/by-id/direct"
+
+    def test_top_level_direct_tty_overrides_nested_tty(self):
+        from pod.routes import dut_direct_tty
+        entry = {"usb": {"via": "agent-direct", "tty": "/dev/top"},
+                 "dut": {"usb": {"conn": "agent-direct", "tty": "/dev/nested"}}}
+        assert dut_direct_tty(entry) == "/dev/top"
+
+    def test_top_level_direct_uses_nested_direct_tty(self):
+        from pod.routes import dut_direct_tty
+        entry = {"usb": {"via": "agent-direct"},
+                 "dut": {"usb": {"connection": "agent-direct", "tty": "/dev/nested"}}}
+        assert dut_direct_tty(entry) == "/dev/nested"
+
+    @pytest.mark.parametrize("entry", [
+        {"dut": {"usb": {"conn": "agent-direct"}}},
+        {"dut": {"usb": {"connection": "agent-direct"}}},
+        {"usb": {"via": "agent-direct"}},
+        {"usb": {"via": "agent-direct"},
+         "dut": {"usb": {"conn": "pod-host", "tty": "/dev/forwarded"}}},
+        {"usb": {"via": "agent-direct"},
+         "dut": {"usb": {"tty": "/dev/unknown"}}},
+    ])
+    def test_missing_direct_tty_is_actionable(self, entry):
+        from pod.routes import dut_direct_tty
+        with pytest.raises(RouteError, match=r"pod route <label> usb agent-direct --tty /dev/serial/by-id/.*dut_open"):
+            dut_direct_tty(entry)
+
+    def test_top_level_forwarded_route_does_not_use_nested_direct_tty(self):
+        from pod.routes import dut_direct_tty
+        entry = {"usb": {"via": "pod-host"},
+                 "dut": {"usb": {"conn": "agent-direct", "tty": "/dev/direct"}}}
+        assert dut_direct_tty(entry) is None

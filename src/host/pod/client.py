@@ -27,7 +27,7 @@ from typing import Callable, List, Optional
 from pod import uart as _uart
 from pod import podlog as _podlog
 from pod.backend import DebugBackend, check_hold_ms, check_write_protect
-from pod.routes import is_local_bench
+from pod.routes import dut_direct_tty, is_local_bench
 from pod.target import STREAM_CONNECT_S, TargetResolver, connect_stream
 
 
@@ -398,7 +398,9 @@ class Pod(DebugBackend):
         Same result shape as dut_exec. No link is built, so there is nothing to
         reattach and no settle delay.
         """
-        res = self._dut_exec_on(tty, code, settle=False)
+        from pod import locks
+        with locks.hold("tty-" + tty, self.caller):
+            res = self._dut_exec_on(tty, code, settle=False)
         res.pop("transport_error", None)
         return dict(res, tty=tty, reattached=False)
 
@@ -1454,6 +1456,11 @@ class Pod(DebugBackend):
         reset_dut (SWD reset -> fresh FRIENDLY REPL), then a power-cycle for a
         truly wedged DUT.
         """
+        from pod import locks
+        with locks.hold("tty-" + device, self.caller):
+            return self._recover_dut_repl_on(device, settle=settle, read_wait=read_wait)
+
+    def _recover_dut_repl_on(self, device, *, settle, read_wait):
         from pod import session as _session
         try:
             sess = _session.ReplSession(
@@ -1580,6 +1587,9 @@ class Pod(DebugBackend):
         state (the export exists, the CDC interface has not enumerated) and not
         something a caller can act on by retrying immediately.
         """
+        tty = dut_direct_tty(getattr(self, "_entry", {}))
+        if tty:
+            return tty
         from pod import usbip as _u
         tty = _u.forwarded_tty(self.attached_ports())
         if tty:
@@ -1610,6 +1620,9 @@ class Pod(DebugBackend):
         the stale-export case rebuilding recovers. A DUT-side exception is not
         that: it is a working link running failing code, so it is returned as-is.
         """
+        tty = dut_direct_tty(getattr(self, "_entry", {}))
+        if tty:
+            return self.direct_exec(tty, code)
         from pod import usbip as _u
         tty = _u.forwarded_tty(self.attached_ports())
         reused = tty is not None
@@ -1860,6 +1873,43 @@ class Pod(DebugBackend):
                      buffer_bytes=None, *, mount=None, pre_exec=None,
                      pre_cp=None, soft_reset=False, unsafe_links=False,
                      reconnect=True):
+        """Open a session, holding the host tty lock until it is closed."""
+        from pod import locks
+        lock = locks.hold("tty-" + device, self.caller) if device else None
+        if lock:
+            lock.__enter__()
+        lock_guard = threading.Lock()
+
+        def release_lock():
+            nonlocal lock
+            with lock_guard:
+                if lock:
+                    held, lock = lock, None
+                    held.__exit__(None, None, None)
+
+        try:
+            sess = self._open_session(
+                log_path, device, on_output, buffer_bytes, mount=mount,
+                pre_exec=pre_exec, pre_cp=pre_cp, soft_reset=soft_reset,
+                unsafe_links=unsafe_links, reconnect=reconnect,
+                on_stopped=release_lock if lock else None)
+        except BaseException:
+            release_lock()
+            raise
+        if lock:
+            close = sess.close
+            def close_locked():
+                try:
+                    return close()
+                finally:
+                    release_lock()
+            sess.close = close_locked
+        return sess
+
+    def _open_session(self, log_path=None, device=None, on_output=None,
+                      buffer_bytes=None, *, mount=None, pre_exec=None,
+                      pre_cp=None, soft_reset=False, unsafe_links=False,
+                      reconnect=True, on_stopped=None):
         """Open a persistent streaming REPL session and return it (opened).
 
         Streams the target's stdout to log_path + an in-memory tail buffer and
@@ -1914,7 +1964,20 @@ class Pod(DebugBackend):
             kwargs["mount"] = os.path.abspath(mount)
         if buffer_bytes is not None:
             kwargs["buffer_bytes"] = buffer_bytes
-        return _session.ReplSession(target, **kwargs).open()
+        if on_stopped:
+            class LockedSession(_session.ReplSession):
+                def _reader(self):
+                    try:
+                        super()._reader()
+                    finally:
+                        # close() owns teardown when it requested the stop.
+                        if not self._stop.is_set():
+                            self._teardown_transport()
+                            on_stopped()
+            session_type = LockedSession
+        else:
+            session_type = _session.ReplSession
+        return session_type(target, **kwargs).open()
 
     # ── DUT-facing peripherals (curated machine helpers, workstream E) ────
 

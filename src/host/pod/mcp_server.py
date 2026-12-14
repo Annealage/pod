@@ -33,7 +33,7 @@ from pod.registry import (get_pod, update_pod, reconcile_dut,
                           dut_protect_ranges)
 from pod.client import (Pod, PodExecError, PodConflictError, LocalBenchError,
                         DEFAULT_SWD_CLKDIV)
-from pod import locks, uart
+from pod import uart
 from pod.backend import MAX_HOLD_MS, debug_backend
 from pod.routes import dut_direct_tty, instruments_pod, is_local_bench, route
 from pod.target import PodUnreachable
@@ -303,6 +303,7 @@ def _default_repl_log(label: str, device: str = None) -> str:
         "pod-repl-%s.log" % _session_id(label, device).replace(":", "-"))
 
 
+
 def _open_session(label: str, log_path: str = None, device: str = None,
                      mount: str = None, exec: str = None, cp=None,
                      soft_reset: bool = False, unsafe_links: bool = False,
@@ -385,10 +386,9 @@ def handle_dut_open(label: str, device: str = None, log_path: str = None,
     """Open (or return the existing) persistent session on the DUT's own CDC
     tty, and return its session id.
 
-    With `device` omitted the USB/IP link is brought up first and the tty it
-    returns is used, so a DUT session is reachable in one call. That bring-up
-    activates the pod USB host, which has been observed to disturb the pod's
-    Wi-Fi link; pass the `device` from a prior dut_link(action="up") to skip it.
+    With `device` omitted, reuse an existing DUT session or use its configured
+    direct tty. Pod-host routes bring up USB/IP if needed; that can disturb the
+    pod's Wi-Fi link. Pass `device` to select a tty explicitly.
 
     recover=True runs Pod.recover_dut_repl on the tty before connecting
     (Ctrl-C then Ctrl-B, to leave a DUT latched in raw REPL mode for the
@@ -397,7 +397,15 @@ def handle_dut_open(label: str, device: str = None, log_path: str = None,
     _open_session for the setup chain and the already-open behaviour.
     """
     result = {}
-    device = _device_or_none(device) or _direct_tty(label)
+    device = _device_or_none(device)
+    if device is None:
+        held = [rec for rec in _SESSIONS.values()
+                if rec["label"] == label and rec["device"] is not None
+                and rec["session"].running]
+        if len(held) > 1:
+            raise ValueError("'%s' holds multiple DUT sessions; pass device explicitly"
+                             % label)
+        device = held[0]["device"] if held else _direct_tty(label)
     if device is None:
         # Bringing the link up runs code on the pod, which needs the pod's single
         # REPL slot; reusing a link this host already holds does not. So only
@@ -631,10 +639,8 @@ def handle_dut_exec(label: str, code: str, wait: float = 1.0) -> dict:
       None when the DUT said nothing within `wait`, which is not the same as
       success: raise `wait`, or read on with session_read from the returned
       cursor.
-    - `via="attach"` with no session open: bring the link up, attach, then exec
-      over mpremote's raw REPL, whose returncode is used directly. Several
-      seconds when the link has to be built, because the pod's usbip server is
-      single-import and a fresh CDC tty has to settle.
+    - With no session, a configured direct tty uses `via="direct"`; otherwise
+      `via="attach"` brings up the pod-host link and executes over mpremote.
     """
     found = _dut_session_for(label)
     if found is not None:
@@ -664,8 +670,7 @@ def handle_dut_exec(label: str, code: str, wait: float = 1.0) -> dict:
                     returncode=returncode, stdout=stdout, stderr=stderr)
     tty = _direct_tty(label)
     if tty:
-        with locks.hold("tty-" + tty, Pod.detached().caller):
-            return dict(Pod.detached().direct_exec(tty, code), via="direct")
+        return dict(Pod.detached().direct_exec(tty, code), via="direct")
     return dict(_pod_for(label).dut_exec(code), via="attach")
 
 
@@ -1527,11 +1532,10 @@ def build_server():
                     "CDC tty and return its session id. THE NORMAL WAY TO WORK "
                     "WITH A DUT: hold this open and drive it with session_send "
                     "/ session_read rather than calling dut_exec repeatedly. "
-                    "With `device` omitted the USB/IP link is brought up first "
-                    "and its tty used, so one call is enough; that bring-up "
-                    "activates the pod USB host, which can disturb the pod's "
-                    "Wi-Fi, so pass the `device` from a prior "
-                    "dut_link(action=\"up\") to skip it. recover=true runs the "
+                    "With `device` omitted an existing DUT session is reused, "
+                    "otherwise the configured direct tty is used. Pod-host "
+                    "routes bring up USB/IP if needed, which can disturb Wi-Fi. "
+                    "Pass `device` to select a tty explicitly. recover=true runs the "
                     "Ctrl-C / Ctrl-B un-stick over the tty first, for a DUT "
                     "latched in raw REPL mode, and folds its verdict into the "
                     "result under `recover`. Streams stdout to a log file AND "
@@ -1548,8 +1552,7 @@ def build_server():
                         "device": {
                             "type": "string",
                             "description": "DUT CDC tty (e.g. /dev/ttyACM0). "
-                                           "Omit to bring the USB/IP link up "
-                                           "and use the tty it returns.",
+                                           "Omit to use the configured USB route.",
                         },
                         "recover": {
                             "type": "boolean",
@@ -1704,6 +1707,7 @@ def build_server():
                     "echoed, and returncode is null when the DUT said nothing "
                     "within `wait` (which is NOT success - raise wait, or read "
                     "on with session_read from the returned cursor). "
+                    "\"direct\" uses the configured host tty without USB/IP. "
                     "\"attach\" brings the link up and attaches; it reuses an "
                     "attachment this host already holds, and only pays a "
                     "multi-second floor when one has to be built, because the "
