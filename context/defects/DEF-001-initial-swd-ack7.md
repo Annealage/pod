@@ -47,6 +47,13 @@ Subsequent tests included 1,000 DPIDR reads, 1,000 CPUID reads, 1,000 parity-che
 
 Tooling for step 2 exists as a plan: [swd-trace.md](../../docs/pod/plan/swd-trace.md), an off-by-default `pod bench swd-trace` / `bench_swd_trace` that brackets a chosen SWD operation with a logic-analyser trace of GP14/15 (no extra wiring).
 
+The tooling is implemented (`pod bench swd-trace` / `bench_swd_trace`, Phases 1-3
+of the plan). Phase 4 is the hardware gate on pod-b: validate PIO0 sampling of
+GP14/15 with an `action=info` trace, reproduce with `action=sysreset`, and run the
+coexistence/teardown checks. This needs pod-b, so coordinate access with its
+fixture owner before running; the host package must be redeployed to the pod first
+(`docs/pod/debug-stack.md` deployment section).
+
 ## Acceptance criteria
 
 - A physical first failure is captured at invalid-ACK detection before recovery, with a pre-armed waveform and enough ordered evidence to identify the trigger and distinguish the relevant alternatives, or evidence explicitly rules out each alternative claimed to be excluded.
