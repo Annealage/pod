@@ -296,12 +296,10 @@ class MEMAP:
         self._csw = None
 
     def reconnect(self, timeout_ms=500):
-        # Re-establish the link after a system reset. Some parts (the i.MX
-        # RT105x) reset their SW-DP and MEM-AP along with the core: the port
-        # stops answering (ack=7) until the line is re-synced, and CSW comes
-        # back at its reset value, which the cached one would skip rewriting.
-        # Retries until a DHCSR read succeeds; a part whose debug port survives
-        # the reset passes on the first attempt.
+        # Re-establish the link after a system reset. The i.MX RT105x has
+        # returned ack=7 during reconnect; the cause is unknown. CSW may also
+        # have reset, so invalidate its cache before reading DHCSR.
+        # Retry until a DHCSR read succeeds or the timeout expires.
         t0 = time.ticks_ms()
         while True:
             try:
