@@ -70,3 +70,15 @@ Disk space was reported full during separate builds. Neither flash result report
 After holding the DUT in place, a newly launched sector-safe server flashed the peer-requested final-on-2 firmware's matching HEX in one verified transaction, without mass erase. The 146 unique sectors ended at `0x6009c000`. ELF SHA256: `c26b96ac78f4b862d2bc29e7e82d5faf312af55c4f3b0e21d2fbab1da1b52c97`; HEX SHA256: `c4f745271b46a04575ed67151598d48ac3acf599ead0db2b53c80ed12681d51d`.
 
 The DUT booted MicroPython `v1.30.0-preview` dated 2026-12-14. CPU-side CRCs `0x707a6f1a`, `0x2db73162` and `0x401901f8` matched the three addressed ranges. LittleFS was accessible, I2C scan returned `[66]`, the `i^0x5a` fixture check matched, and the fixture was released.
+
+## 2026-12-14 bounded reproduction
+
+Earlier records show the same ACK symptom before the 2026-12-11 and 2026-12-14 incidents. A 2026-11-14 pod log records `read_dp 0x0: ack=7` at the start of a 16 KiB flash stream, before `flm_begin`, followed by `write_ap 0x0: ack=7` after erase and programming. Its source image and preceding target state are unknown. On 2026-12-08, a 635,596-byte AIO-051 binary flash reported `read_dp` ACK=7 at stream boundaries and a final CRC mismatch; an immediate reflash of the same image verified. These records do not establish that the failures had the same physical cause.
+
+With the fixture owner standing off, the first 4 KiB of that AIO-051 binary, SHA256 `ff1af953264f8f5b6971d0d4d757def5efc7f3a32d60c16f6da0731306c88672`, was placed in an Intel HEX at the previously tested scratch sector `0x60100000..0x60101000`. The sector was backed up before the test and is outside the installed firmware image and below LittleFS. The sample flash and restoration of the original sector both completed with verification. Two further SYSRESETREQ controls ran without flashing or calling the flash algorithm.
+
+All six reset reconnects in those operations logged `read_dp 0x0: ack=7`: the reset-and-halt and final reset in each flash, and both reset-only controls. In each case the error was logged 4 ms after reconnect began; reconnect completed 11–12 ms after the error. The reset-only controls show that this ACK symptom can occur without an FLM operation. The flash CRC mismatch and `write_ap` ACK failures were not reproduced.
+
+No pre-recovery waveform was captured, so this establishes the reset/reconnect timing but not whether the target debug port, SWD framing or another physical cause produced the ACK. Logs and the scratch backup are retained on the host under `~/.cache/annealage-pod/recovery/20261214-ack7-retry/`.
+
+After the test the scratch sector matched its backup byte-for-byte. The three firmware CRCs remained `0x707a6f1a`, `0x2db73162` and `0x401901f8`; LittleFS was accessible, I2C scan returned `[66]`, and the 256-byte `i^0x5a` pattern matched. GPIO9 was input and its timer was absent. No mass erase or wiring change was made.
