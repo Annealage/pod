@@ -125,6 +125,16 @@ the host timebase is exact.
 TCP port (the `dump_stream` pattern: bounded blocks, no pod filesystem). For
 small captures the REPL return path also works.
 
+**Non-blocking lifecycle.** `capture()` is `start()` + `finish()`: `start()`
+builds the program, allocates the buffer, and activates the SM/DMA without
+waiting; `finish()` runs the bounded wait (DMA or polled) and returns the same
+result dict. Use the split form when you need to bracket other work between
+arming the capture and collecting it, e.g. `ops.swd_trace` traces the SWD lines
+around one SWD operation (see `plan/swd-trace.md`). `la_capture`/`la_stream`
+keep using the blocking `capture()`. Teardown removes only this analyser's
+program (`remove_program`), never the whole block, so a co-tenant on another
+SM of PIO0 (the SPI target on sm0) keeps its program.
+
 ## Host side
 
 - `pod/vcd.py`: decode raw packed samples -> VCD (GTKWave / PulseView / sigrok
@@ -135,6 +145,12 @@ small captures the REPL return path also works.
   on PIO0 and leaves any SWD session untouched.
 - CLI `pod bench la <label> --pins 16-23 --rate 1e6 --depth 20000 [--trigger 16:rise]
   --out cap.vcd`; MCP tool `bench_la`.
+- `Pod.swd_trace(action=..., pins=(14, 15), ...)` invokes `ops.swd_trace`
+  over the REPL, receives the samples on port 3337, and decodes to VCD; the
+  result also carries the diaglog events since the trace mark and the
+  detection-time record. CLI `pod bench swd-trace <label> [--action
+  sysreset|halt|info] [--pins 13-15] [--rate 12.5e6] [--depth N] [--out
+  trace.vcd]`; MCP tool `bench_swd_trace`. See `plan/swd-trace.md`.
 
 ## Using the logic analyser
 
@@ -296,6 +312,11 @@ it); if a channel is flat/noisy, check that pin's wire and the shared ground.
    so a capture leaves the SWD session up (validated on the real `la_stream` path:
    `ops.info` before/after a capture identical, `swd_intact=True`). Call
    `ops.close()` manually to end the session. (2026-06-05)
+9. [ ] Cross-PIO sampling: PIO0 input-only sampling of GP14/15 while PIO1 drives
+   them (`ops.swd_trace` with `action=info` must decode the DPIDR read in the
+   VCD). The mechanism is validated for SPI cross-checks
+   (`plan/spi-la-concurrency.md`); the GP14/15 case is pending the pod-b gate
+   in `plan/swd-trace.md` Phase 4.
 
 ## Decisions (settled 2026-06-03)
 

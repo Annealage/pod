@@ -194,6 +194,19 @@ The flashing operations run the generic CMSIS-FLM algorithm in target SRAM
   GP13 actively pulls the DUT's reset line down and can hold a DUT in reset from
   power-on. Parking is what makes "nobody is using nRST" mean inert.
 - `close() -> {ok}` - resume the target and drop the cached session.
+- `swd_trace(action="sysreset", pins=(14, 15), rate=12500000, depth=320000,
+  sm_id=1, port=3337) -> {ok, err, action, port, events, detection, ...}` -
+  brackets one SWD operation with a logic-analyser trace of the SWD lines
+  (DEF-001). Starts the LA on PIO0 (input-only sampling of `pins` while PIO1
+  drives them), runs the action through the cached session, streams the packed
+  samples over TCP `port` in the `la_stream` wire format, and returns the
+  diaglog events since the trace mark. `action` is `sysreset`, `halt`, or
+  `info` (DPIDR/CPUID reads only). Inside the trace, `swd_pio.trace_armed`
+  arms a detection record: the first invalid ACK is captured at detection
+  (request byte, raw ACK bits, retry count) before `_recover_invalid_ack`
+  drains the line; `detection` is that record or None. Off by default: nothing
+  captures unless this entry point is called. Host surface: `pod bench
+  swd-trace` / `bench_swd_trace`. See `plan/swd-trace.md`.
 
 Single-shot register/memory peek-poke (the host `read_reg`/`write_reg`/
 `read_mem`/`write_mem` and their MCP/CLI tools drive these). Unlike `gdb_serve`,

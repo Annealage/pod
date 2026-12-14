@@ -54,7 +54,8 @@ The pod must have `annealage_pod.debug` resident at `/lib` for the DUT flash/res
 
 The tree mirrors the MCP surface: flat verbs address the pod itself, `pod dut <verb>`
 addresses the device under test, and `pod bench <verb>` drives the pod's instruments. MCP
-tool `dut_flash` is `pod dut flash`, `bench_la` is `pod bench la`.
+tool `dut_flash` is `pod dut flash`, `bench_la` is `pod bench la`, `bench_swd_trace` is
+`pod bench swd-trace`.
 
 The pod itself:
 
@@ -120,6 +121,9 @@ The pod's instruments, pointed at the DUT:
 pod bench gpio <label> <pin> [--value 0|1] [--pull up|down]   read or drive a pod GPIO
 pod bench adc <label> <pin>                                   sample a pod ADC channel
 pod bench la <label> [--pins 16-23] [--rate 1e6] [--depth N] [--trigger 16:rise] [--out cap.vcd]
+pod bench swd-trace <label> [--action sysreset|halt|info] [--pins 14-15] [--rate 12.5e6]
+                      [--depth N] [--sm-id 1] [--out swd-trace.vcd]
+                                      trace the SWD lines around one SWD operation (capture -> VCD)
 pod bench device <label> [up|status|down] --bus i2c|spi
                           i2c: [--addr 0x42] [--regs 0xAB 0xCD ...] [--i2c-bus 1] [--scl 11] [--sda 10]
                           spi: [--mode 0..3] [--miso 16] [--mosi 19] [--sck 18] [--cs 17]
