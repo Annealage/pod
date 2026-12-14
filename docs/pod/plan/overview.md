@@ -134,6 +134,9 @@ Cross-cutting plans (standalone docs in this dir, not a single numbered phase):
   pack-versus-registry geometry question. The generic CMSIS-FLM runner is now the
   only flash backend; `flash_nrf52.py` and the `loader` parameter are gone.
 - `swd-robustness.md` - from the i.MX RT1052 dead-SWD incident: one reset ladder (SYSRESETREQ, halt in place, re-sync, nRST per target), per-target debug profiles, verify that works when flash is unmapped to SWD, interrupt-safe flashing, watchdog handling, the stream-boundary root cause, and a `dut diagnose` tool.
+- `swd-trace.md` - a reusable, off-by-default `pod bench swd-trace` /
+  `bench_swd_trace` that brackets a chosen SWD operation (default SYSRESETREQ)
+  with a PIO0 LA trace of the SWD lines, for DEF-001 ACK=7 investigation.
 - [DEF-001: initial intermittent SWD ACK=7](../../../context/defects/DEF-001-initial-swd-ack7.md) -
   open investigation into the original physical trigger and the evidence needed.
 

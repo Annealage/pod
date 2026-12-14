@@ -45,6 +45,8 @@ Subsequent tests included 1,000 DPIDR reads, 1,000 CPUID reads, 1,000 parity-che
 2. Pre-arm capture of synchronised SWCLK, SWDIO, nRST and target supply/ground evidence where possible. Record the first invalid ACK at its detection point before recovery, with minimal non-blocking recording that does not perturb wire timing, and retain ordered diagnostic events. Keep the safe drain and line reset intact. Capture relevant DHCSR, DP CTRL/STAT, AP state and reset cause only where safe, without changing target state to collect diagnostics before recording the first error. Label reads obtained after recovery as post-recovery; they do not establish the original state.
 3. Use the captured evidence to distinguish target reset, power or debug-port silence from SWD timing/framing and watchdog or XIP stalls. Record the setup, bounds, sequence and results, including failed reproduction attempts.
 
+Tooling for step 2 exists as a plan: [swd-trace.md](../../docs/pod/plan/swd-trace.md), an off-by-default `pod bench swd-trace` / `bench_swd_trace` that brackets a chosen SWD operation with a logic-analyser trace of GP14/15 (no extra wiring).
+
 ## Acceptance criteria
 
 - A physical first failure is captured at invalid-ACK detection before recovery, with a pre-armed waveform and enough ordered evidence to identify the trigger and distinguish the relevant alternatives, or evidence explicitly rules out each alternative claimed to be excluded.
