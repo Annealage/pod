@@ -312,11 +312,11 @@ it); if a channel is flat/noisy, check that pin's wire and the shared ground.
    so a capture leaves the SWD session up (validated on the real `la_stream` path:
    `ops.info` before/after a capture identical, `swd_intact=True`). Call
    `ops.close()` manually to end the session. (2026-06-05)
-9. [ ] Cross-PIO sampling: PIO0 input-only sampling of GP14/15 while PIO1 drives
-   them (`ops.swd_trace` with `action=info` must decode the DPIDR read in the
-   VCD). The mechanism is validated for SPI cross-checks
-   (`plan/spi-la-concurrency.md`); the GP14/15 case is pending the pod-b gate
-   in `plan/swd-trace.md` Phase 4.
+9. [x] Cross-PIO sampling: PIO0 input-only sampling of GP14/15 while PIO1 drives
+   them validated on pod-b (2026-12-15). `ops.swd_trace` with `action=info`
+   captured the DPIDR read; the request `0xA5`, ACK `001` (OK) and the 32 data
+   bits decoded to `0x0bd11477`, matching the DPIDR read directly off the target,
+   with correct parity. See `plan/swd-trace.md` Phase 4 and DEF-001.
 
 ## Decisions (settled 2026-06-03)
 

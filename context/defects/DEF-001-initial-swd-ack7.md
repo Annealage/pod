@@ -91,3 +91,51 @@ All six reset reconnects in those operations logged `read_dp 0x0: ack=7`: the re
 No pre-recovery waveform was captured, so this establishes the reset/reconnect timing but not whether the target debug port, SWD framing or another physical cause produced the ACK. Logs and the scratch backup are retained on the host under `~/.cache/annealage-pod/recovery/20261214-ack7-retry/`.
 
 After the test the scratch sector matched its backup byte-for-byte. The three firmware CRCs remained `0x707a6f1a`, `0x2db73162` and `0x401901f8`; LittleFS was accessible, I2C scan returned `[66]`, and the 256-byte `i^0x5a` pattern matched. GPIO9 was input and its timer was absent. No mass erase or wiring change was made.
+
+## 2026-12-15 SWD line trace hardware gate (Phase 4)
+
+The off-by-default SWD line trace from [swd-trace.md](../../docs/pod/plan/swd-trace.md)
+was deployed to pod-b and run against the Arch Mix DUT. Host surface: `pod bench
+swd-trace` / `bench_swd_trace`; pod side `ops.swd_trace` with the armed detection
+record in `swd_pio`. No wiring change; the LA samples GP14/15 on PIO0 while PIO1
+drives them.
+
+**Gate 1, cross-PIO sampling validated.** `action=info` at 12.5 MHz captured the
+DPIDR read. The request byte `0xA5` appears exactly once; the ACK samples `001`
+(OK) and the 32 data bits decode to `0x0bd11477`, matching the DPIDR read directly
+off the target, with correct parity. This is the known-good control: PIO0 input-only
+sampling of GP14/15 while PIO1 drives them reproduces a live SWD transaction
+bit-for-bit. (The first attempt at 25 MHz oversampled SWCLK but the window was too
+short to catch the connect; 12.5 MHz gives a ~16 ms window, enough.)
+
+**Detection record functionally verified.** With `trace_armed` set, a read that
+samples ack=7 records `{'op':'read','addr':0,'req':165,'ack':7,'raw':7,'retries':1}`
+(`req` 165 = `0xA5`, the DPIDR read) at detection, before `_recover_invalid_ack`.
+Disarmed, the same read records nothing. The hook changes no recovery behaviour.
+
+**Gate 2, reproduction: not reproduced in this batch.** Six `action=sysreset`
+traces (12.5 MHz, full AIRCR-write-to-reconnect window) all completed with
+`detection: None` and reconnect events present; no invalid ACK was observed. The
+2026-12-14 bounded reproduction had logged ack=7 on all six reset reconnects, so
+the symptom is intermittent and did not recur here. Each trace's VCD and the pod's
+`events`/`detection` are retained. A caveat for future waveform analysis: a naive
+scan of the raw SWDIO for an `ack=7` bit pattern yields false positives inside the
+line-reset run of 1s; the detection record, which only samples at genuine request
+boundaries, is the authoritative signal, not a raw bit-pattern search.
+
+**Gate 3, coexistence and teardown validated.** With the SPI target resident on
+PIO0 sm0 and Wi-Fi live, an `action=info` trace on PIO0 sm1 completed. The arbiter
+refused a plain LA capture on the SPI-held sm0 with `PioConflict: PIO0 sm0 held by
+'spi_target'`; an LA on the free sm1 succeeded; the SPI target stayed functional
+throughout. After the trace the `swd-trace` claim was gone, `trace_armed` was
+disarmed, and a subsequent plain LA and SWD session worked. No residual claim.
+
+**DUT state preserved.** No mass erase. `discover()` returns DPIDR `0xbd11477`,
+AP IDR `0x4770041`, ROM base `0xe00fd003`, CPUID `0x411fc271`; LittleFS accessible
+(4096 blocks, 41 free). The SPI target was released and the SWD session closed,
+leaving the arbiter empty. The fixture lock was removed and the owner notified.
+
+The initiating physical cause of the original ACK=7 remains open: the trace
+instrument is validated and the detection record works, but the intermittent
+failure did not recur during this batch, so no first-failure waveform was captured.
+The ticket stays open per the acceptance criteria.

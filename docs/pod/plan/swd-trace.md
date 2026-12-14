@@ -126,6 +126,29 @@ already indexed), DEF-001 (link from Next steps, added with this plan).
 4. Record waveform, events and detection-time record in DEF-001, including
    any failed attempts.
 
+### Phase 4 results (2026-12-15, pod-b + Arch Mix)
+
+Gates 1 and 3 passed; gate 2 did not reproduce. Recorded in DEF-001 with the
+waveforms under `~/.cache/annealage-pod/recovery/20261215-swd-trace-gate/`.
+
+1. **Cross-PIO sampling: validated.** `action=info` at 12.5 MHz decoded the
+   DPIDR read bit-for-bit (request `0xA5`, ACK `001` OK, data `0x0bd11477`
+   matching the target, parity correct). Marked as checklist item 9 in
+   `logic-analyser.md`. A 25 MHz attempt oversampled SWCLK but the window was too
+   short to catch the connect; 12.5 MHz gives the ~16 ms window the plan sized.
+2. **Reproduction: not reproduced this batch.** Six `action=sysreset` traces all
+   completed with `detection: None`; the intermittent ACK did not recur. Caveat
+   recorded: a raw SWDIO bit-pattern scan for `ack=7` gives false positives inside
+   the line-reset run of 1s; the armed detection record (sampling only at genuine
+   request boundaries) is the authoritative signal. The detection record itself
+   was functionally verified with a stubbed ack=7 read.
+3. **Coexistence and teardown: validated.** Trace on PIO0 sm1 with the SPI target
+   resident on sm0 and Wi-Fi live; the arbiter refused a plain LA on the held sm0
+   (`PioConflict`), sm1 LA worked, the SPI target stayed up, and no `swd-trace`
+   claim or armed flag remained afterwards.
+4. DUT state preserved (no mass erase, LittleFS intact); fixture released and the
+   owner notified.
+
 ## Limits and scope
 
 - Digital evidence only. A trace showing the target driving `111` rules in
