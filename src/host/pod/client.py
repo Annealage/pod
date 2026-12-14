@@ -2184,6 +2184,93 @@ class Pod(DebugBackend):
                 "rate": rate_actual, "clkdiv": clkdiv, "words": words,
                 "complete": bool(complete), "samples": samples}
 
+    @staticmethod
+    def _swd_trace_cmd(action: str, pins, rate: int, depth: int,
+                       sm_id: int, port: int) -> str:
+        """Build the on-pod swd_trace invocation (pure, for testability)."""
+        return (
+            "import annealage_pod.debug.ops as o;"
+            "print(o.swd_trace(%r, pins=%r, rate=%d, depth=%d, sm_id=%d, port=%d))"
+            % (action, tuple(pins), int(rate), depth, sm_id, port)
+        )
+
+    def swd_trace(self, action: str = "sysreset", pins=(14, 15), rate: int = 12_500_000,
+                  depth: int = 320000, out_path: str = "swd-trace.vcd",
+                  port: int = 3337, sm_id: int = 1) -> dict:
+        """Trace the pod's SWD lines around one SWD operation and write a VCD.
+
+        Mirrors logic_analyse but brackets an op (action: 'sysreset'/'halt'/'info')
+        and returns the pod's diaglog events plus the detection-time record.
+        Returns {ok, out_path, width, rate, clkdiv, words, complete, samples, events, detection}.
+        """
+        from pod import vcd
+
+        result: dict = {}
+
+        def _run():
+            try:
+                result["out"] = self.exec(self._swd_trace_cmd(
+                    action, pins, rate, depth, sm_id, port))
+            except Exception as exc:  # noqa: BLE001 - surfaced to caller
+                result["exc"] = exc
+
+        worker = threading.Thread(target=_run)
+        worker.start()
+        sock = None
+        for _ in range(150):
+            if "exc" in result:
+                break
+            try:
+                sock = socket.create_connection(
+                    self._resolver.endpoint(port), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if sock is None:
+            worker.join()
+            exc = result.get("exc")
+            raise RuntimeError(
+                "could not connect to pod SWD-trace port %d: %r\n%s"
+                % (port, exc, getattr(exc, "stderr", "") or ""))
+        sock.settimeout(60)
+        try:
+            words, w, clkdiv, complete = struct.unpack(
+                "<IIII", self._recv_exact(sock, 16))
+            raw = self._recv_exact(sock, words * 4)
+        finally:
+            sock.close()
+        worker.join()
+        if "exc" in result:
+            raise result["exc"]
+
+        rate_actual = self.SYS_HZ / clkdiv
+        if pins == (14, 15):
+            names = ["SWDIO", "SWCLK"]
+        elif pins == (13, 15):
+            names = ["NRST", "SWDIO", "SWCLK"]
+        else:
+            names = None
+        samples = vcd.decode_to_vcd(raw, words, w, rate_actual, out_path,
+                                    names=names)
+
+        meta = _last_dict(result.get("out", ""))
+        result_dict = {
+            "ok": bool(meta.get("ok", True)),
+            "out_path": out_path,
+            "width": w,
+            "rate": rate_actual,
+            "clkdiv": clkdiv,
+            "words": words,
+            "complete": bool(complete),
+            "samples": samples,
+            "events": meta.get("events"),
+            "detection": meta.get("detection"),
+            "action": action,
+        }
+        if meta.get("ok") is False:
+            result_dict["error"] = meta.get("err")
+        return result_dict
+
     # ── stubbed methods (pending future phases) ──────────────────────────
 
     def _usbip_host(self):

@@ -1,5 +1,5 @@
 """Locks down the MCP/CLI surface contract (docs/pod/plan/mcp-surface.md):
-exactly 30 namespaced MCP tools with one dispatch branch each, the
+exactly 31 namespaced MCP tools with one dispatch branch each, the
 multiplexed tools (dut_reg, dut_mem, dut_link, bench_device) routing on
 their read/write/action/bus arguments, and the CLI's nested `pod dut <verb>`
 / `pod bench <verb>` tree, with nothing outside that contract reachable on
@@ -73,8 +73,8 @@ EXPECTED_TOOLS = {
     "dut_open", "session_send", "session_read", "session_close",
     "dut_exec", "dut_identify", "dut_halt", "dut_resume", "dut_reg", "dut_mem",
     "dut_gdb", "dut_flash", "dut_erase", "dut_flm", "dut_reset", "dut_link",
-    "bench_gpio", "bench_adc", "bench_la", "bench_device", "bench_device_regs",
-    "bench_uart",
+    "bench_gpio", "bench_adc", "bench_la", "bench_swd_trace", "bench_device",
+    "bench_device_regs", "bench_uart",
 }
 
 # Names that must never appear on the MCP surface. Each operation they
@@ -92,15 +92,15 @@ REMOVED_TOOLS = {
 
 
 class TestMcpToolListExact:
-    """The tool list is exactly the 30 named tools, no more and no fewer."""
+    """The tool list is exactly the 31 named tools, no more and no fewer."""
 
     def test_tool_list_has_no_duplicates(self):
         names = _tool_list_names()
         assert len(names) == len(set(names))
 
-    def test_tool_list_is_exactly_the_30_named_tools(self):
+    def test_tool_list_is_exactly_the_31_named_tools(self):
         assert set(_tool_list_names()) == EXPECTED_TOOLS
-        assert len(_tool_list_names()) == 30
+        assert len(_tool_list_names()) == 31
 
 
 class TestMcpDispatchParity:
@@ -500,6 +500,7 @@ BENCH_VERB_ARGS = {
     "gpio": ["nope", "5"],
     "adc": ["nope", "5"],
     "la": ["nope"],
+    "swd-trace": ["nope"],
     "device": ["nope"],
     "device-regs": ["nope", "--bus", "spi"],
     "uart": ["nope"],
@@ -570,7 +571,7 @@ class TestCliSubcommandSetIsExact:
             capsys, monkeypatch, ["pod", "dut", "__nope__", "x"])
         assert choices == set(DUT_VERB_ARGS)
 
-    def test_bench_subcommand_choices_are_exactly_the_6_verbs(self, monkeypatch, capsys):
+    def test_bench_subcommand_choices_are_exactly_the_7_verbs(self, monkeypatch, capsys):
         choices = self._choices_from_error(
             capsys, monkeypatch, ["pod", "bench", "__nope__", "x"])
         assert choices == set(BENCH_VERB_ARGS)
@@ -718,7 +719,7 @@ class TestDutOpenRecover:
 
 
 class TestHandlerNamesMirrorTools:
-    """Every public handle_* function is one of the 30 tools and every tool has
+    """Every public handle_* function is one of the 31 tools and every tool has
     one, so the importable Python API and the MCP surface name the same set of
     operations. Helpers that are not tools are private."""
 

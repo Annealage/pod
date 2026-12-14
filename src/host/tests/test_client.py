@@ -529,6 +529,16 @@ class TestLogicAnalyser:
         assert "rate=2000000" in cmd
         assert "trigger=(16, 'rise')" in cmd
 
+    def test_swd_trace_cmd_basic(self):
+        cmd = Pod._swd_trace_cmd("sysreset", (14, 15), 12500000, 320000, 1, 3337)
+        assert "swd_trace" in cmd
+        assert "'sysreset'" in cmd
+        assert "pins=(14, 15)" in cmd
+        assert "rate=12500000" in cmd
+        assert "depth=320000" in cmd
+        assert "sm_id=1" in cmd
+        assert "port=3337" in cmd
+
     def test_recv_exact_assembles(self):
         assert Pod._recv_exact(_FakeSock(b"abcdef", split=2), 6) == b"abcdef"
 

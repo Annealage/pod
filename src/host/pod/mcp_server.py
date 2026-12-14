@@ -13,7 +13,7 @@ dut_open) -> repeat.
           SWD debug port); dut_flash, dut_erase, dut_reset, dut_flm (its
           flash); dut_link (its USB/IP link)
   bench_  the pod's instruments pointed at the DUT: bench_gpio, bench_adc,
-          bench_la, bench_device, bench_device_regs, bench_uart
+          bench_la, bench_swd_trace, bench_device, bench_device_regs, bench_uart
 
 The mcp import is guarded so this module can be imported and tested even if
 the mcp package is absent. build_server() is only called from main().
@@ -1255,6 +1255,16 @@ def handle_bench_la(label: str, base_pin: int, width: int = 1,
         out_path=out_path, sm_id=sm_id, names=names)
 
 
+def handle_bench_swd_trace(label: str, action: str = "sysreset",
+                           pins=(14, 15), rate: int = 12500000,
+                           depth: int = 320000,
+                           out_path: str = "swd-trace.vcd", sm_id: int = 1) -> dict:
+    """Trace the SWD lines around one SWD operation and write a VCD."""
+    return _instr_for(label).swd_trace(
+        action=action, pins=tuple(pins), rate=rate, depth=depth,
+        out_path=out_path, sm_id=sm_id)
+
+
 def handle_bench_uart(label: str, port: int = None, duration: float = 30.0) -> dict:
     """Capture DUT UART output for `duration` seconds.
 
@@ -2252,6 +2262,35 @@ def build_server():
                 },
             ),
             Tool(
+                name="bench_swd_trace",
+                description=(
+                    "Trace the pod's SWD lines (GP14/GP15 by default; input-only "
+                    "sampling on PIO0 while PIO1 drives them) around one SWD "
+                    "operation and write a VCD. action is 'sysreset' (default), "
+                    "'halt', or 'info' (DPIDR/CPUID read only). For "
+                    "intermittent-ACK investigation: the waveform shows what was "
+                    "on the wire at the first invalid ACK, captured at detection "
+                    "before recovery; the result carries the diaglog events since "
+                    "the trace mark and the detection-time record (request byte, "
+                    "raw ACK bits, retry count) when an invalid ACK occurred. Off "
+                    "by default: nothing captures unless this tool is called."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "label": {"type": "string", "description": "Pod label."},
+                        "action": {"type": "string", "enum": ["sysreset", "halt", "info"], "description": "SWD operation to bracket.", "default": "sysreset"},
+                        "pins": {"type": "array", "items": {"type": "integer"}, "description": "[first, last] contiguous GPIOs traced (default SWDIO/SWCLK).", "default": [14, 15]},
+                        "rate": {"type": "integer", "description": "Sample rate in Hz.", "default": 12500000},
+                        "depth": {"type": "integer", "description": "Samples to capture; the buffer caps at 20000 words (80 KB).", "default": 320000},
+                        "out_path": {"type": "string", "description": "Output VCD path.", "default": "swd-trace.vcd"},
+                        "sm_id": {"type": "integer", "description": "PIO0 state machine id (sm0 is the SPI target).", "default": 1},
+                    },
+                    "required": ["label"],
+                },
+            ),
+            Tool(
                 name="bench_device",
                 description=(
                     "Bring up, inspect, or release the pod presenting itself "
@@ -2517,6 +2556,15 @@ def build_server():
                     arguments.get("depth", 8000), arguments.get("trigger"),
                     arguments.get("out_path", "capture.vcd"),
                     arguments.get("sm_id", 0), arguments.get("names"))
+            elif name == "bench_swd_trace":
+                result = await asyncio.to_thread(
+                    handle_bench_swd_trace, arguments["label"],
+                    arguments.get("action", "sysreset"),
+                    arguments.get("pins", [14, 15]),
+                    arguments.get("rate", 12500000),
+                    arguments.get("depth", 320000),
+                    arguments.get("out_path", "swd-trace.vcd"),
+                    arguments.get("sm_id", 1))
             elif name == "bench_device":
                 result = await asyncio.to_thread(
                     handle_bench_device, arguments["label"],

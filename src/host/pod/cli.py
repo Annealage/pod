@@ -12,9 +12,9 @@ Command tree:
       the device under test, by every route: its REPL (session and
       one-shot), its debug port (SWD), its flash, and the USB/IP link that
       carries it.
-  bench gpio|adc|la|device|device-regs|uart
+  bench gpio|adc|la|swd-trace|device|device-regs|uart
       the pod's instruments pointed at the DUT: GPIO, ADC, logic analyser,
-      the I2C/SPI device personalities, the UART tap.
+      the SWD line trace, the I2C/SPI device personalities, the UART tap.
 
 Registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)
 """
@@ -1142,6 +1142,17 @@ def cmd_bench_la(args):
     return 0 if result.get("ok") else 1
 
 
+def cmd_bench_swd_trace(args):
+    pod = _instruments_pod(args.label)
+    base, width = _parse_pins(args.pins)
+    result = pod.swd_trace(
+        action=args.action, pins=(base, base + width - 1),
+        rate=int(float(args.rate)), depth=args.depth,
+        out_path=args.out, sm_id=args.sm_id)
+    print(result)
+    return 0 if result.get("ok") else 1
+
+
 def cmd_bench_device(args):
     """Bring up, query, or release an I2C or SPI device personality on the pod.
 
@@ -1737,6 +1748,22 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
     p.add_argument("--sm-id", type=int, default=0, dest="sm_id",
                    help="PIO0 state machine id (default: 0; PIO2 is CYW43 Wi-Fi)")
 
+    # bench swd-trace (SWD line trace around one SWD operation)
+    p = bench_sub.add_parser(
+        "swd-trace",
+        help="Trace the SWD lines around one SWD operation (capture -> VCD)")
+    p.add_argument("label")
+    p.add_argument("--action", default="sysreset", choices=["sysreset", "halt", "info"],
+                   help="SWD operation to bracket (default: sysreset)")
+    p.add_argument("--pins", default="14-15",
+                   help="Pin or range traced (default: 14-15 = SWDIO/SWCLK)")
+    p.add_argument("--rate", default="12.5e6", help="Sample rate Hz (default: 12.5e6)")
+    p.add_argument("--depth", type=int, default=320000,
+                   help="Samples to capture (default: 320000)")
+    p.add_argument("--sm-id", type=int, default=1, dest="sm_id",
+                   help="PIO0 state machine id (default: 1; sm0 is the SPI target)")
+    p.add_argument("--out", default="swd-trace.vcd", help="Output VCD path")
+
     # bench device (i2c or spi personality: bring up / status / release)
     p = bench_sub.add_parser(
         "device",
@@ -1847,6 +1874,7 @@ registry: $POD_CONFIG_DIR/pods.json (default: ~/.config/pod/pods.json)""",
             "gpio": cmd_bench_gpio,
             "adc": cmd_bench_adc,
             "la": cmd_bench_la,
+            "swd-trace": cmd_bench_swd_trace,
             "device": cmd_bench_device,
             "device-regs": cmd_bench_device_regs,
             "uart": cmd_bench_uart,
