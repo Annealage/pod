@@ -132,13 +132,17 @@ class LogicAnalyser:
         pio_arbiter.release(self._name)
 
     def capture(self, rate, depth, trigger=None):
-        """Capture `depth` samples at ~`rate` Hz; return a result dict.
+        """Blocking capture; see start()/finish() for the split form."""
+        self.start(rate, depth, trigger)
+        return self.finish()
+
+    def start(self, rate, depth, trigger=None):
+        """Begin sampling at ~`rate` Hz for `depth` samples without blocking.
 
         trigger: None (start immediately) or (pin, cond), cond in
-        ('rise','fall','high','low'). Returns:
+        ('rise','fall','high','low'). finish() waits and returns:
           {ok, width, base_pin, rate (actual Hz), depth, words,
            samples_per_word, complete, buf (array 'I')}
-        `complete` is False if a trigger never fired (capture timed out).
         """
         if trigger is not None:
             tpin, cond = trigger
@@ -168,9 +172,29 @@ class LogicAnalyser:
                             count=words, ctrl=ctrl, trigger=False)
             self.dma.active(1)
             self.sm.active(1)
-            # bound the wait: capture time + slack (a trigger may never fire)
-            budget = int(words * 32 / self.width / actual * 1000) + 3000
-            t0 = time.ticks_ms()
+        else:
+            # Polled fallback: start() only activates the SM; finish() does the
+            # rate-limited sm.get() loop, fine for slow signals.
+            self._polled_i = 0
+            self.sm.active(1)
+        self._clkdiv = clkdiv
+        self._rate_actual = actual
+        self._words = words
+        self._depth_actual = depth_actual
+        self._use_dma = use_dma
+
+    def finish(self):
+        """Wait for the started capture and return the same dict shape as
+        capture(). Raises RuntimeError if start() was not called; a repeated
+        finish() after teardown raises too (self.sm is None)."""
+        if self.sm is None:
+            raise RuntimeError("start() not called")
+        words = self._words
+        actual = self._rate_actual
+        # bound the wait: capture time + slack (a trigger may never fire)
+        budget = int(words * 32 / self.width / actual * 1000) + 3000
+        t0 = time.ticks_ms()
+        if self._use_dma:
             # sleep_ms(1) (not a tight `pass` spin): the CYW43 Wi-Fi driver is
             # cooperatively scheduled, and a spin here starves it - the socket
             # servicing stalls mid-capture, which wedged la_stream over Wi-Fi.
@@ -179,21 +203,22 @@ class LogicAnalyser:
             complete = not self.dma.active()
         else:
             # Polled fallback: rate-limited, fine for slow signals.
-            self.sm.active(1)
             mv = self.buf
-            i = 0
-            budget = int(words * 32 / self.width / actual * 1000) + 3000
-            t0 = time.ticks_ms()
+            i = self._polled_i
             while i < words and time.ticks_diff(time.ticks_ms(), t0) < budget:
                 mv[i] = self.sm.get()
                 i += 1
+            self._polled_i = i
             complete = i >= words
 
         buf = self.buf
         self._teardown()
+        # Teardown nulled self.sm; a repeated finish() raises, not a re-wait.
+        self.sm = None
         return {
             "ok": True, "width": self.width, "base_pin": self.base_pin,
-            "rate": actual, "clkdiv": clkdiv, "depth": depth_actual, "words": words,
+            "rate": actual, "clkdiv": self._clkdiv, "depth": self._depth_actual,
+            "words": words,
             "samples_per_word": 32 // self.width if self.width in (1, 2, 4, 8, 16, 32) else None,
-            "dma": use_dma, "complete": complete, "buf": buf,
+            "dma": self._use_dma, "complete": complete, "buf": buf,
         }

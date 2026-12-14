@@ -35,6 +35,19 @@ _WAIT_MS = 50
 _WAIT_MAX = 20000
 _WAIT_CHECK = 32
 
+# Detection-time record for ops.swd_trace (DEF-001): while trace_armed, the
+# first invalid ACK is captured at detection, before _recover_invalid_ack
+# drains the line. Off by default; disarmed reads/writes are unaffected.
+trace_armed = False
+trace_record = None
+
+
+def _note_invalid_ack(op, addr, req, ack, raw, retries):
+    global trace_record
+    if trace_record is None:
+        trace_record = {"op": op, "addr": addr, "req": req, "ack": ack,
+                        "raw": raw, "retries": retries}
+
 
 def _wait_over(n, t0):
     return n >= _WAIT_MAX or time.ticks_diff(time.ticks_ms(), t0) > _WAIT_MS
@@ -275,6 +288,8 @@ class SWDPio:
             if ack == SWD_OK:
                 break
             if ack != SWD_WAIT and ack != SWD_FAULT:
+                if trace_armed:
+                    _note_invalid_ack("read", addr, req, ack, raw, n + 1)
                 self._recover_invalid_ack()
                 return ack, None
             self._trn_read_to_write()
@@ -305,6 +320,8 @@ class SWDPio:
             raw = self.read_bits(self.TRN_WR + 3)
             ack = (raw >> self.TRN_WR) & 0x7
             if ack != SWD_OK and ack != SWD_WAIT and ack != SWD_FAULT:
+                if trace_armed:
+                    _note_invalid_ack("write", addr, req, ack, raw, n + 1)
                 self._recover_invalid_ack()
                 return ack
             self._trn_read_to_write()

@@ -1179,3 +1179,81 @@ def la_stream(base_pin, width=1, rate=1000000, depth=8000, trigger=None,
                     "depth": r["depth"], "words": r["words"],
                     "complete": r["complete"]})
     return out
+
+
+# Bracket one SWD operation with a PIO0 LA trace of the SWD lines for the
+# DEF-001 intermittent ACK=7 investigation. The swd_pio detection record is
+# armed only inside the trace; samples stream to the host in the la_stream wire
+# format on `port` (16-byte LE header then packed samples).
+@_guarded('swd-trace')
+def swd_trace(action="sysreset", pins=(14, 15), rate=12_500_000, depth=320000,
+              sm_id=1, port=3337, accept_timeout=20):
+    import socket
+    import struct as _struct
+    from . import logic_analyser, pio_arbiter
+    if action not in ("info", "sysreset", "halt"):
+        raise ValueError("swd_trace() unknown action: %r" % (action,))
+    base, last = pins
+    width = last - base + 1
+    if not (1 <= width <= 32):
+        raise ValueError("swd_trace() pins must be contiguous GPIOs, width 1..32")
+    mark = diaglog.seq()
+    swd_pio.trace_armed = True
+    swd_pio.trace_record = None
+    err = None
+    r = None
+    act = None
+    a = None
+    cl = None
+    srv = socket.socket(socket.AF_INET6)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("::", port))
+        srv.listen(1)
+        cl, _ = netutil.accept(srv, accept_timeout)   # bounded + Ctrl-C-interruptible
+        # Bound the data phase too: a half-open / flaky Wi-Fi connection could
+        # otherwise wedge sendall forever. A capture streams in well under this.
+        cl.settimeout(accept_timeout)
+        # Distinct owner name: a concurrent plain LA capture (owner "la") on
+        # the same SM is refused.
+        pio_arbiter.claim("swd-trace", sm_id // 4, sm_id % 4)
+        a = logic_analyser.LogicAnalyser(base, width=width, sm_id=sm_id,
+                                         name="swd-trace")
+        # Input-only sampling begins now: PIO0 samples the GP pins while PIO1
+        # drives them.
+        a.start(rate, depth)
+        dp, ap, cm = _ensure()
+        if action == "info":
+            act = {"dpidr": dp.dpidr, "cpuid": cm.cpuid()}
+        elif action == "sysreset":
+            cm.sysreset()
+            cm.resume()
+        else:
+            cm.reset_and_halt()
+        r = a.finish()
+        cl.sendall(_struct.pack("<IIII", r["words"], r["width"], r["clkdiv"],
+                                1 if r["complete"] else 0))
+        cl.sendall(bytes(memoryview(r["buf"])))
+    except Exception as e:  # noqa: BLE001 - return as a result, not a raise
+        err = repr(e)
+    finally:
+        swd_pio.trace_armed = False
+        record = swd_pio.trace_record
+        if a is not None:
+            try:
+                a.release()
+            except Exception:
+                pass
+        pio_arbiter.release("swd-trace")
+        if cl is not None:
+            cl.close()
+        srv.close()
+    out = {"ok": err is None, "err": err, "action": action, "port": port,
+           "events": diaglog.since(mark), "detection": record}
+    if act is not None:
+        out["info"] = act
+    if r is not None:
+        out.update({"width": r["width"], "rate": r["rate"], "clkdiv": r["clkdiv"],
+                    "depth": r["depth"], "words": r["words"],
+                    "complete": r["complete"]})
+    return out

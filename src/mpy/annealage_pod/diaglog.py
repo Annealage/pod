@@ -120,6 +120,13 @@ def tail(n=40):
     return [_ring[i % _N].rstrip("\n") for i in range(first, _seq)]
 
 
+def since(mark):
+    """Events with seq >= mark as a list of lines (no newline), oldest first."""
+    _flush_rep()
+    first = max(0, _seq - _N, mark)
+    return [_ring[i % _N].rstrip("\n") for i in range(first, _seq)]
+
+
 def clear():
     """Reset the ring and reader cursor (tests, and a fresh capture)."""
     global _seq, _last_body, _rep, _next, _pend
